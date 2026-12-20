@@ -1464,6 +1464,44 @@ only in the rate and attribute byte for byte alike; the report warning and
 text lines; legacy and missing-`session_end` artifacts; a real `Session`
 including a forked child; a wall step reordering spans in the view).
 
+### Unreleased: one physical RAPL domain read through two interfaces
+
+*Why.* A native Intel host (i7-10700, Ubuntu 24.04, kernel 6.8, no GPU)
+exposes package-0 and its DRAM through both `intel-rapl` (MSR) and
+`intel-rapl-mmio`, and the mmio zones are root-only. The sampler records every
+zone it finds, so `power.csv` carried an always-empty
+`rapl_package-0_intel-rapl-mmio:0_uj` and `rapl_dram_intel-rapl-mmio:0:0_uj`
+beside the readable `intel-rapl:0` and `intel-rapl:0:2` columns (199 samples
+each). A RAPL domain group is summed only when *every* column yields a delta
+(`_sum_complete`, correct for several sockets), so the empty alias made the
+group `unavailable / insufficient_samples` for the whole program, every span
+and the reports. The reverse case was a second defect: with both interfaces
+readable the group was *summed*, counting the same joules twice.
+*Change:* `attribution.select_rapl_sources` treats columns as aliases of one
+domain only when they are in the same domain group, name the same socket (the
+first number of the zone path; the sub-zone numbers differ between interfaces,
+e.g. DRAM is `:0:2` on MSR and `:0:0` on mmio) and come from different powercap
+control types. One control type is kept: the first, `intel-rapl` before others,
+whose columns can all be differenced; if none can, `intel-rapl` is kept and the
+group fails as before. Left-out columns are listed on the domain as
+`excluded_columns` (`column`, `reason` = `unreadable_alternative` or
+`duplicate_interface`, `same_domain_as`), present only when something was left
+out. Used by `Timeline` (whole program, spans, reports) and the v1 attribution.
+`timeline.rapl_columns_without_range` no longer counts a left-out column.
+*Changed values:* a recording with an unreadable alias previously gave null and
+now gives the measured value; a recording with two readable aliases previously
+gave twice the energy and now gives it once. *Not changed:* columns of one
+control type are never collapsed (several sockets, several zones on one
+interface still sum, and one socket with no readable counter still makes the
+total unavailable); `core`, `uncore` and `psys` handling; wraparound (each kept
+column unwraps with its own range); a missing, discontinuous or too-short
+counter is still unavailable or invalid, never zero; the alias choice rests on
+readability, not on whether two readable counters agree. Recordings with no
+aliased columns (the golden fixtures, the frozen runs, `results/`) are
+reproduced byte for byte. *Not claimed:* that the MSR and mmio counters read
+the same value on a host where both are readable (not checked).
+Tests: `tests/test_rapl_aliases.py` (31).
+
 ## Remaining references to the research repository
 
 The research repository is not a dependency: no code imports it, no test

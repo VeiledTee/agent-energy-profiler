@@ -13,8 +13,8 @@ The first release published on PyPI. Versions 0.1.0–0.4.0 below were
 development milestones and were never published; installing 0.5.0 gives
 their changes too, so read 0.4.0 if you used the repository before.
 
-**Measurement behaviour since 0.4.0: three changes, none rewriting a
-recorded value.**
+**Measurement behaviour since 0.4.0: four changes; only the last can change a
+number, and only where it was wrong.**
 
 - *Time axis (new recordings only).* Spans and the power timeline are matched
   on the monotonic clock instead of the wall clock, so a wall-clock step can
@@ -26,6 +26,10 @@ recorded value.**
   `limited` or `unverified`.
 - *Clock-rate detection.* A check and a `CLOCK_RATE` warning. It changes no
   value and corrects nothing.
+- *RAPL interface aliases.* One CPU or DRAM domain exposed by two powercap
+  interfaces (`intel-rapl` and `intel-rapl-mmio`) is now measured once. An
+  unreadable alias no longer makes a readable counter `unavailable`, and two
+  readable aliases are no longer summed. See the entry below.
 
 The v1 and v2 golden fixtures and the frozen research runs are reproduced
 exactly. One full text report also gained an explanatory line (`est. gpu J`,
@@ -53,6 +57,28 @@ changes a recorded value.
 - Not corrected: the clock's *rate*. A host whose monotonic clock runs fast
   (3.4% on one WSL2 boot) inflates durations and estimates by that fraction;
   see the next section (detected, not corrected) and README, Limitations.
+
+### Fixed: a RAPL domain read through two interfaces
+
+On an Intel host that lists package-0 and its DRAM under both `intel-rapl`
+(MSR) and `intel-rapl-mmio`, with the mmio zones root-only, the empty mmio
+columns in `power.csv` made `cpu_package` and `dram` `unavailable /
+insufficient_samples` for the whole program, every span and the reports,
+although the MSR counters had a full set of samples. The cause was the rule
+that a RAPL group is summed only when every column yields a delta.
+
+- Columns that name the same socket under different powercap control types are
+  one domain. The first control type (`intel-rapl`, then others) whose columns
+  can all be differenced is used; the rest are left out.
+- Two readable interfaces are counted once, not summed. This lowers a value
+  that was double-counted.
+- Left-out columns appear as `excluded_columns` on the domain
+  (`unreadable_alternative` or `duplicate_interface`), only when there are
+  any.
+- Unchanged: several sockets still sum and still need every socket readable;
+  `core`, `uncore` and `psys` handling; wraparound; a missing or invalid
+  counter stays unavailable or invalid and is never zero. Recordings without
+  aliased columns are read byte for byte as before.
 
 ### Added: clock-rate detection (detection only)
 

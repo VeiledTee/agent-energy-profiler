@@ -135,8 +135,10 @@ class Timeline:
 		#: never interpolated across long unread gaps.
 		self.sparse_counter = policy in ("boundaries", "every_n_rows")
 		self.gpu_energy_raw = list(gpu_energy.values())
-		self.n_rapl_columns_without_range = sum(1 for c in rapls if ranges.get(c) is None)
-		pkg, core, dram = v1.classify_rapl(rapls)
+		pkg, core, dram, self.rapl_excluded = v1.classify_rapl_sources(rapls)
+		left_out = {r["column"] for r in self.rapl_excluded}
+		self.n_rapl_columns_without_range = sum(
+			1 for c in rapls if c not in left_out and ranges.get(c) is None)
 		self.groups = {}
 		for domain, cols in (("cpu_package", pkg), ("cpu_core", core), ("dram", dram)):
 			self.groups[domain] = (list(cols), v1.prepare_rapl_group(self.ts, cols, ranges))
@@ -191,6 +193,12 @@ class Timeline:
 		status = m.MEASURED if value is not None else _status_for(reason)
 		d = m.domain(value, status, reason, RAPL_SOURCE, m.SAMPLED,
 		             raw=_samples_in(group, names, t0, t1))
+		# only when another interface stood in, so every other recording's
+		# domain records are byte for byte what they were
+		left_out = [r for r in self.rapl_excluded
+		            if set(r["same_domain_as"]) & set(names)]
+		if left_out:
+			d["excluded_columns"] = left_out
 		if domain == "cpu_core":
 			d["diagnostic"] = True
 		return d

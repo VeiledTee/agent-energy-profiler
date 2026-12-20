@@ -53,6 +53,7 @@ import bisect
 import csv
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 
@@ -187,6 +188,84 @@ def classify_rapl(rapl_cols):
 		elif "core" in lowered:
 			core[name] = values
 	return package, core, dram
+
+
+# rapl_<zone name>_<control type>:<socket>[:<sub-zone>]_uj, the shape
+# hardware.rapl.column_names gives a powercap zone. The control type is the
+# powercap interface (`intel-rapl` = MSR, `intel-rapl-mmio` = memory-mapped).
+_POWERCAP_COLUMN = re.compile(r"^rapl_.+_(?P<control>[A-Za-z][\w-]*):(?P<socket>\d+)(?::\d+)*_uj$")
+_MIN_USABLE = 2  # a counter needs two readings to be differenced at all
+
+
+def _n_usable(values):
+	return sum(1 for v in values if v is not None)
+
+
+def select_rapl_sources(cols):
+	"""(columns to sum, [excluded column records]) for one RAPL domain group.
+
+	One physical domain can be exposed by more than one powercap interface:
+	on Intel hosts `intel-rapl` (MSR) and `intel-rapl-mmio` both list package-0
+	and its DRAM. They are the same hardware counter read twice. Summing both
+	double-counts, and requiring both to be readable (every column of a group
+	must yield a delta) makes one unreadable alias -- the mmio zones are
+	root-only on current kernels -- discard a perfectly good counter.
+
+	Columns are treated as aliases only when they are in the same domain group,
+	name the same socket (the number after the first ':' of the zone path; the
+	sub-zone numbers differ between interfaces, so they are not compared) and
+	come from DIFFERENT control types. Of the aliases one control type is kept:
+	the first, in the order `intel-rapl` then alphabetical, whose columns are
+	all differenceable. If none is, the first in that order is kept, so the
+	group still fails exactly as it did before rather than being repaired from
+	a counter that also has no data. Columns of one control type are never
+	collapsed, so several sockets or several zones on one interface still sum
+	completely, and a column this cannot parse is left alone.
+
+	Excluded columns are returned, not dropped silently, so the report can say
+	which counter stood in for which.
+	"""
+	by_socket = {}
+	for name in cols:
+		match = _POWERCAP_COLUMN.match(name)
+		key = ("socket", int(match["socket"])) if match else ("column", name)
+		control = match["control"] if match else name
+		by_socket.setdefault(key, {}).setdefault(control, []).append(name)
+	dropped = {}
+	for by_control in by_socket.values():
+		if len(by_control) < 2:
+			continue
+		order = sorted(by_control, key=lambda c: (c != "intel-rapl", c))
+		ok = {c: all(_n_usable(cols[n]) >= _MIN_USABLE for n in by_control[c])
+		      for c in order}
+		kept = next((c for c in order if ok[c]), order[0])
+		for control in order:
+			if control == kept:
+				continue
+			for name in by_control[control]:
+				dropped[name] = {
+					"column": name,
+					"reason": ("duplicate_interface" if ok[control]
+					           else "unreadable_alternative"),
+					"same_domain_as": sorted(by_control[kept]),
+				}
+	return ({n: v for n, v in cols.items() if n not in dropped},
+	        [dropped[n] for n in sorted(dropped)])
+
+
+def classify_rapl_sources(rapl_cols):
+	"""classify_rapl(), then select_rapl_sources() on each group.
+
+	Returns (package, core, dram, excluded) with `excluded` the records of
+	every column left out of a sum because another interface covers the same
+	domain.
+	"""
+	groups, excluded = [], []
+	for group in classify_rapl(rapl_cols):
+		kept, dropped = select_rapl_sources(group)
+		groups.append(kept)
+		excluded.extend(dropped)
+	return groups[0], groups[1], groups[2], excluded
 
 
 def backward_steps(ts):
@@ -576,7 +655,7 @@ def attribute_events(events, ts, gpus, rapls, rapl_ranges=None):
 	`rapl_ranges` maps RAPL column -> max_energy_range_uj (load_power_meta);
 	omitted, every range is unknown and wraps are reported unavailable.
 	"""
-	pkg_cols, core_cols, dram_cols = classify_rapl(rapls)
+	pkg_cols, core_cols, dram_cols, _ = classify_rapl_sources(rapls)
 	pkg_p = prepare_rapl_group(ts, pkg_cols, rapl_ranges)
 	core_p = prepare_rapl_group(ts, core_cols, rapl_ranges)
 	dram_p = prepare_rapl_group(ts, dram_cols, rapl_ranges)
@@ -725,7 +804,7 @@ def main():
 		      f"end < start. NVML counter energies are unaffected; affected "
 		      f"trajectories are flagged clock_anomaly=true.", file=sys.stderr)
 
-	pkg_cols, core_cols, dram_cols = classify_rapl(rapls)
+	pkg_cols, core_cols, dram_cols, _ = classify_rapl_sources(rapls)
 	print(f"GPU energy source: {gpu_src['counter']} from NVML counter, "
 	      f"{gpu_src['integrated']} integrated from power curve, "
 	      f"{gpu_src['unavailable']} unavailable (null, not 0)")

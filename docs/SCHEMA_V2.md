@@ -142,6 +142,7 @@ device yields a valid difference; otherwise it is `unavailable` or `invalid`.
 | Field | Meaning |
 |---|---|
 | `energy.cpu_package`, `energy.dram` | domain measurements from the sampled RAPL counters (`method = sampled_counter_interpolated`). `below_resolution` is null: RAPL resolution is uncharacterised |
+| `energy.<rapl domain>.excluded_columns` | only when a column was left out because another powercap interface covers the same domain (e.g. `intel-rapl-mmio` beside `intel-rapl`): `[{column, reason: "unreadable_alternative" or "duplicate_interface", same_domain_as: [columns used]}]`. One physical domain is measured once |
 | `energy.cpu_core` | the same, with `"diagnostic": true`. Never in `total` |
 | `estimates.gpu` | `{energy_j, status: "estimated" or "unavailable", method: "power_integration", detail}` |
 | `total.energy_j` | gpu + cpu_package + dram, only if all three are measured; else null |
