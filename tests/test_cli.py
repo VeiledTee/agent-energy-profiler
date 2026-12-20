@@ -159,7 +159,10 @@ class TestRun(CliCase):
 		from unittest import mock
 		from agent_energy_profiler import cli as cli_module
 		with mock.patch("importlib.util.find_spec", return_value=None):
-			self.assertIn("agent-energy-profiler[gpu]", cli_module._no_gpu_hint())
+			hint = cli_module._no_gpu_hint()
+			self.assertIn("agent-energy-profiler[gpu]", hint)
+			# not on PyPI yet: the command must name a source pip can install from
+			self.assertIn("git+https://github.com/VeiledTee/agent-energy-profiler", hint)
 
 
 class TestAttributeReportExport(CliCase):

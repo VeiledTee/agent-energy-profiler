@@ -44,36 +44,71 @@ workflow explorer of your operations, with time, energy and how each number
 was obtained.
 
 ![Workflow explorer: agent:answer with its children llm:generate,
-retrieval:search and verify:check, each with time, estimated GPU energy and
-share](https://raw.githubusercontent.com/VeiledTee/agent-energy-profiler/main/docs/images/workflow-explorer.png)
+retrieval:search and verify:check, each with time and estimated GPU energy;
+only llm:generate is ranked, the two short operations are limited and not
+ranked](https://raw.githubusercontent.com/VeiledTee/agent-energy-profiler/main/docs/images/workflow-explorer.png)
 
 *A real report of the [quick start](#quick-start) below (NVIDIA RTX 4090,
 WSL2, default mode). The workload is CPU-only, so its GPU values, estimates
-marked `~`, mainly reflect the GPU's idle draw while each step ran.*
+marked `~`, mainly reflect the GPU's idle draw while each step ran. The two
+short operations are `limited`: the GPU reported no new power value during
+some of their spans, so they are not ranked.*
 
-> **Status:** beta (0.5.0), `pip install agent-energy-profiler`. The
-> numbers are whole-device hardware readings, not per-process energy, and
-> their accuracy has not been checked against an external meter. See
-> [Measurement limitations](#measurement-limitations) before relying on them.
+> **Status:** beta (0.5.0). Not on PyPI yet: install it from GitHub
+> ([Installation](#installation-and-platform-support)). The numbers are
+> whole-device hardware readings, not per-process energy, and their
+> accuracy has not been checked against an external meter. See
+> [Measurement limitations](#measurement-limitations) and
+> [Short operations](#short-operations-what-the-numbers-can-and-cannot-show)
+> before relying on them.
+
+## What it measures and where it fits
+
+It reads **device-level hardware energy counters**: the NVIDIA GPU through
+NVML, the CPU package and DRAM through Linux RAPL. It assigns that energy to
+your named spans by their time windows. It does not measure the energy of a
+single process, model energy from hardware specifications, or estimate
+emissions unless you supply a grid intensity.
+
+Tools that measure a whole program or a whole run give one figure per run.
+This profiler answers a different question: in a program made of many steps
+(retrieval, model calls, tool calls, verification), during which steps was
+the energy used, and how far can each number be trusted? Every value has
+one of four kinds:
+
+| Kind | Shown as | Meaning |
+|---|---|---|
+| **Measured** | a number | the difference of a hardware energy counter between two readings |
+| **Estimated** | `~` before the number | sampled average power integrated over the span; never added to measured values |
+| **Unavailable** | `n/a` and a reason | no defensible reading (no counter, failed read, outside the sampler's timeline, ...); never shown as 0 |
+| **Below resolution** | a measured number, flagged `quantised` | the span was shorter than the counter's update interval, so the value is 0 or one whole update step |
+
+**Why the hardware has to be checked.** Energy counters differ between
+GPUs and drivers. On the development machine every read of the GPU energy
+counter lowered what it reported (by ~10 ms of accumulation), and the
+averaged power reading updates only every 100 ms and lags load changes.
+`agent-energy-profiler validate` measures what your machine provides, and
+the default mode never reads the counter per span unless that test showed
+it is safe ([Choosing a measurement mode](#choosing-a-measurement-mode)).
 
 ## Quick start
 
-You need Linux (or WSL2) and Python 3.9 or later. No GPU, API key or model
-download is needed for this example. (On Debian and Ubuntu, `python3 -m
-venv` needs the `python3-venv` package.)
+You need Linux (or WSL2), Python 3.9 or later and `git`. No GPU, API key or
+model download is needed for this example. (On Debian and Ubuntu, `python3
+-m venv` needs the `python3-venv` package.)
 
-**1. Install** (required):
+**1. Install from GitHub** (required; the package is not on PyPI yet):
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install agent-energy-profiler
+pip install "agent-energy-profiler @ git+https://github.com/VeiledTee/agent-energy-profiler"
 ```
 
 With an NVIDIA GPU (optional), install the `gpu` extra instead, so that GPU
 energy can be read:
 
 ```bash
-pip install "agent-energy-profiler[gpu]"
+pip install "agent-energy-profiler[gpu] @ git+https://github.com/VeiledTee/agent-energy-profiler"
 ```
 
 **2. Save this as `quickstart.py`.** It is a three-step pipeline in pure
@@ -164,17 +199,23 @@ ENERGY SUMMARY (brief)
              DRAM         n/a, not measured (no_counter)
 
 Operations ranked by ESTIMATED GPU energy (~): 10 Hz sampled power integrated over each span,
-  not a counter measurement; leaf spans only, so nothing is counted twice
+  not a counter measurement; leaf spans only, so nothing is counted twice;
+  only where the reported power changed inside every span (a time-resolution
+  check, not an accuracy check)
     #  operation                    n     total       p50       p95    GPU J est.   share  notes
-    1  llm:generate                 3  900.0 ms  300.0 ms  300.0 ms       ~33.549   81.0%
-    2  retrieval:search             3  150.0 ms   50.0 ms   50.0 ms        ~5.618   13.6%  short
-    3  verify:check                 3   60.0 ms   20.0 ms   20.0 ms        ~2.228    5.4%  short
+    1  llm:generate                 3  900.0 ms  300.0 ms  300.0 ms       ~33.549  100.0%
     -  agent:answer                 3    1.11 s  370.2 ms  370.2 ms           n/a          parent
-  share: of the ranked operations' GPU J only. ~ marks an estimate.
+    -  retrieval:search             3  150.0 ms   50.0 ms   50.0 ms        ~5.618          limited 2/3
+    -  verify:check                 3   60.0 ms   20.0 ms   20.0 ms        ~2.228          limited 2/3
+  share: of ~33.549 J, the total of the 1 ranked operation (estimated GPU); not of the whole run
+    or of unranked rows. ~ marks an estimate.
   parent: has child spans; an estimate covers the children too, so it is not ranked (their own
     rows are)
-  short: spans shorter than the 100.0 ms power sampling interval; their estimates are
-    interpolated, not observed
+  limited: during these spans the GPU's reported power never changed (no new value was reported,
+    or no reading was taken), so the timeline has no reading of their own power and the estimate
+    (~) is not ranked. This is a check of time resolution, not of accuracy: the estimate is kept
+    and may be close (a steady load, or many back-to-back runs), and ranked estimates are not
+    validated either
 
 Coverage per span
   GPU:         0 of 12 measured, 12 estimated (not measured: not_read_by_mode x12)
@@ -196,12 +237,18 @@ How to read it:
   instruments: they are never added together or compared as one ranking.
   [Choosing a measurement mode](#choosing-a-measurement-mode) explains when
   per-span values are measured instead.
-- **Per operation.** `llm:generate` is ranked first: about 81% of the
-  ranked estimates. `agent:answer` is the parent of the other three. Its
-  estimate would include theirs, so it is listed (`parent`) but not ranked.
+- **Per operation.** Only `llm:generate` is ranked. Its 300 ms spans each
+  saw at least one new power value. That makes it eligible for ranking; it
+  does not make its estimate accurate. Its `100.0%` share is of the ranked
+  total the `share:` line names (~33.5 J), not of the run's 47.9 J. `retrieval:search` (50 ms) and
+  `verify:check` (20 ms) are `limited`: in 2 of their 3 spans the GPU
+  reported no new power value, so their estimates are shown but not ranked
+  ([why](#short-operations-what-the-numbers-can-and-cannot-show)).
+  `agent:answer` is the parent of the other three. Its estimate would include
+  theirs, so it is listed (`parent`) but not ranked.
 - **Device-level.** This pipeline runs entirely on the CPU, so the GPU
   figures are mostly the GPU's idle draw while each step ran. That is why
-  the ranking follows the time column here. A span's value is what the
+  the estimates follow the time column here. A span's value is what the
   device used while the span was open, not what the span caused.
 - **Missing is `n/a`, never 0.** WSL2 exposes no CPU (RAPL) counters, so
   CPU package energy is `n/a` with its reason.
@@ -232,10 +279,13 @@ energy used? Read it top to bottom:
    marked `~`) or measured CPU package energy. One basis per table:
    measured and estimated values are never ranked together.
 2. **Ranked rows** are where to look first. `share` is each operation's
-   part of the ranked operations' energy, not of the whole run.
+   part of the ranked operations' energy, not of the whole run; the
+   `share:` line under the table gives that total in joules.
 3. **Unranked rows (`-`)** have no comparable value. The note says why:
-   `parent`, `shared`, `partial`, `none` or `quantised`. They are listed,
-   never shown as 0 J.
+   `parent`, `shared`, `partial`, `none`, `quantised`, `limited` (an
+   estimate with no new power reading inside some of its spans) or
+   `unverified` (the power timeline needed for that check was missing or did
+   not match). They are listed, never shown as 0 J.
 4. **Whole run** is measured device energy for the session. It includes
    time no span covers, and it is never split between operations.
 5. **The last lines** say how many spans have values and which warnings the
@@ -434,14 +484,21 @@ Every artifact and report records the mode, who chose it and why. Details:
 
 ## Installation and platform support
 
+The package is not on PyPI yet. Install it from GitHub (needs `git`):
+
 ```bash
-pip install agent-energy-profiler                 # core: no dependencies
-pip install "agent-energy-profiler[gpu,otel]"     # with extras
+# core: no dependencies
+pip install "agent-energy-profiler @ git+https://github.com/VeiledTee/agent-energy-profiler"
+# with extras
+pip install "agent-energy-profiler[gpu,otel] @ git+https://github.com/VeiledTee/agent-energy-profiler"
+# pinned to one commit, for a reproducible environment (any commit id or tag)
+pip install "agent-energy-profiler[gpu] @ git+https://github.com/VeiledTee/agent-energy-profiler@COMMIT"
 ```
 
-The development version: `pip install "agent-energy-profiler @
-git+https://github.com/VeiledTee/agent-energy-profiler"`, or from a clone
-`pip install .` (`pip install -e '.[test]'` to develop). Optional extras:
+`pip freeze` records the exact commit an unpinned install got. In a
+`requirements.txt`, use the same `name[extras] @ git+URL@COMMIT` line. From a
+clone: `pip install .` (`pip install -e '.[test]'` to develop). Optional
+extras:
 
 | Extra | Adds | Needed for |
 |---|---|---|
@@ -476,14 +533,55 @@ spans, timings, hierarchy, reports and exports. Run
 | CPU package and DRAM `n/a` (`no_counter`) | RAPL is not exposed (WSL2, most VMs and containers) or not readable by your user; on many Linux systems the counters are readable only by root | `agent-energy-profiler validate` lists readable zones |
 | Spans have timings but no energy, and no estimates | the program used `Session(...)` or `Session.from_env(...)` on its own, without a sampler | use `Session.profile(...)`, or run it under `agent-energy-profiler run` ([Two ways to run](#two-ways-to-run)) |
 | "profile incomplete: ... failed" | the sampler or attribution failed after your code ran; the raw files are kept | run the `attribute` and `report` commands the message names |
-| "spans fall outside the hardware timeline" | the sampler stopped early, or the system clock stepped during the run (seen a few times in several hundred short test runs under WSL2) | profile again; `agent-energy-profiler attribute ... --allow-uncovered` keeps the covered spans |
+| "spans fall outside the hardware timeline" | the sampler stopped early. In a recording made before monotonic alignment (or with an older sampler), also a backward step of the system clock: those were matched by wall-clock time, and under WSL2 the clock can be stepped repeatedly (on one boot of the development machine, back by ~1 s every ~32 s) | profile again with this version; `agent-energy-profiler attribute ... --allow-uncovered` keeps the covered spans |
+| "different monotonic clock domains" or "monotonic timestamps are unusable" | the spans and `power.csv` come from different boots or time namespaces (e.g. the sampler on the host, the program in a container with its own clock), or `power.csv` was edited | record both on the same host and boot; the energy is refused rather than misaligned |
+| `TIMELINE_CLOCK_STEP` warning; estimates `unverified (timeline clock stepped backwards)` | a recording matched by wall-clock time (made before monotonic alignment) whose clock stepped backwards while the sampler ran: windows near the step are unreliable and estimates are not ranked | the values are kept but should not be compared; profile again with this version. `CLOCK_ANOMALY` alone, in a run matched on the monotonic clock, only means the spans' wall-clock times are off |
 | Per-span GPU `n/a` with reason `not_read_by_mode`, and an `est. gpu J` column | expected in `sampled` mode | see [Choosing a measurement mode](#choosing-a-measurement-mode) |
-| The brief summary says "Not ranked by energy" | no operation has a comparable value for all of its spans: they overlapped (`shared`), every value is below the counter's resolution, or nothing was measured or estimated | the reason is printed; see [Finding where the energy goes](#finding-where-the-energy-goes) |
+| The brief summary says "Not ranked by energy" | no operation has a comparable value for all of its spans: they overlapped (`shared`), every value is below the counter's resolution, the GPU reported no new power value during some spans (`limited`, common for spans under ~100 ms), the power timeline is missing or does not match (`unverified`), or nothing was measured or estimated | the reason is printed; see [Finding where the energy goes](#finding-where-the-energy-goes) |
 | `RESOLUTION_UNKNOWN` warning | the GPU counter's update interval was not characterised | `agent-energy-profiler validate --json hw.json`, then `run --hardware-report hw.json` |
 | `0 J` or `BELOW_RESOLUTION` on short spans | the span is shorter than the counter's update interval (~100 ms on the development GPU) | profile longer operations, or read these values as quantised |
 | `run: ... already exists; use a new --out-dir`, or `FileExistsError` from `Session.profile(out_dir=...)` | a run is never overwritten | choose a new directory, or leave `out_dir` out for a generated one |
 | `SUMMARY_MISSING` warning | `spans_attributed.jsonl` was copied without `session_summary.json` | report on the whole run directory |
 | `otel-export` reports a missing module | the OpenTelemetry extras are not installed | install `[otel]`, or `[otlp]` for `--endpoint` |
+
+## Short operations: what the numbers can and cannot show
+
+Many agent steps take milliseconds. An experiment on the development machine
+(RTX 4090, WSL2, default `sampled` mode, real GPU and CPU work) ran a
+GPU-heavy and a CPU-only operation of the same length alternately and asked
+whether the per-span GPU estimate could tell them apart
+([docs/SHORT_SPANS.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/SHORT_SPANS.md)):
+
+| Operation length | Time | Per-span GPU energy |
+|---|---|---|
+| 1–100 ms | reliable; an empty span costs ~16 µs, and wrapping a 2–20 ms operation added 54–120 µs | estimate is one power reading × the duration; GPU and CPU operations got the same value (ratio 0.97) |
+| 100 ms–1 s | reliable | power lags the load: at 200 ms the CPU operation got *more* than the GPU one (0.87) |
+| 1–10 s | reliable | estimates begin to follow the work (1.6 at 2 s, 3.6 at 5 s; isolated blocks: ~9–11 by the counter) |
+
+What does work for short operations:
+
+- **Totals.** Summed over 12–30 s, span estimates were 0.93–1.04 of the
+  energy counter, even when the split between operations was wrong.
+- **Groups.** The same short operation repeated back to back for several
+  seconds agreed with the counter as a group as well as a long operation did
+  (2 ms GPU operations in 6 s blocks: 0.90–0.92 of the counter).
+- **Not a faster sampler.** On this GPU the averaged power value changes
+  every 100 ms. A 50 Hz sampler gave the same results as 10 Hz.
+
+The brief and HTML reports rank an operation by estimate only if the GPU
+reported a new power value inside every one of its spans. Otherwise the
+operation is listed as `limited`, with its summed estimate but no rank. This
+is a check of whether the timeline holds a reading of the span's own power,
+not of accuracy, in either direction. A `limited` estimate may be close (a
+steady load). A ranked one may be wrong: the 200 ms inversion above passes
+the check. The check reads the run's own timeline and assumes no update
+rate. If that timeline is missing or is not the one the estimates came from,
+nothing is ranked by estimate: the values are shown as `unverified`. To
+compare short operations, wrap a batch in one span.
+
+These numbers come from one GPU and driver; another device may update or
+average power differently. Agreement with the counter is agreement between
+two readings of the same device, not accuracy: there was no external meter.
 
 ## Measurement limitations
 
@@ -511,6 +609,28 @@ The profiler reports what the hardware counters report. In particular:
   describes how it would be).
 - **RAPL (CPU package, DRAM) has not been validated on real hardware.** It is
   tested only with synthetic counters.
+- **Spans and hardware samples are matched on the monotonic clock** when
+  both were recorded on the same Linux boot (the report says `clocks ...
+  monotonic`), so a wall-clock step cannot move them. Recordings made
+  before this, or off Linux, are matched by wall-clock time as before;
+  there a backward step makes nearby windows unreliable, and the reports
+  warn (`TIMELINE_CLOCK_STEP`) and do not rank estimates.
+- **Durations, and so estimates, are only as accurate as the host clock's
+  rate.** Durations use `CLOCK_MONOTONIC`, which follows the kernel's
+  frequency setting. On one boot of the WSL2 development machine the kernel
+  tick was set 3.4% long, so durations and estimated joules (power ×
+  duration) came out ~3.4% high and average power ~3.3% low; the wall clock
+  was stepped back ~1.1 s every ~32 s to compensate. Counter-measured joules
+  are not affected. **The profiler now detects this, and does not correct
+  it.** Each session reads `CLOCK_MONOTONIC` and `CLOCK_MONOTONIC_RAW` when it
+  starts and when it closes; if they differ by more than 0.1% over at least
+  10 s, the report warns `CLOCK_RATE` with the measured discrepancy, the
+  interval and the clocks. Shorter sessions are marked `too_short` (not
+  judged), and a missing RAW clock (not Linux) is reported as `unavailable`.
+  No value is rescaled, and 0.1% is a warning threshold, not an accuracy
+  guarantee: neither clock is checked against true time. Recordings made
+  before this have no check. To test a host without a session:
+  `python -c "from agent_energy_profiler import clocks; print(clocks.measure_rate(60))"`.
 - **Not measured:** storage, network, fans, power-supply losses, facility
   overhead, and the energy of a single process on a shared device. Idle
   draw is not subtracted. One `Session` per process; energy is not split
@@ -562,6 +682,7 @@ OpenTelemetry attribute namespace `aep.*`, and the recorded value
 | HTML report: views, privacy, view-model contract | [docs/HTML_REPORT.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/HTML_REPORT.md) |
 | OpenTelemetry correlation and export | [docs/OPENTELEMETRY.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/OPENTELEMETRY.md) |
 | LangGraph | [docs/LANGGRAPH.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/LANGGRAPH.md) |
+| Short operations (1 ms–10 s): feasibility and overhead | [docs/SHORT_SPANS.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/SHORT_SPANS.md), data in [results/short_span/](https://github.com/VeiledTee/agent-energy-profiler/blob/main/results/short_span/summary.md) |
 | GPU counter disturbance study | [docs/NVML_COUNTER_VALIDATION.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/NVML_COUNTER_VALIDATION.md), raw data in [results/](https://github.com/VeiledTee/agent-energy-profiler/blob/main/results/README.md) |
 | How accuracy would be validated with an external meter | [docs/HARDWARE_VALIDATION_PROTOCOL.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/HARDWARE_VALIDATION_PROTOCOL.md) |
 | Origin, reference artifacts and change log of measurement semantics | [docs/PROVENANCE.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/PROVENANCE.md) |

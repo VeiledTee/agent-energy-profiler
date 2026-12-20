@@ -323,11 +323,20 @@ function chip(text, title, cls) {
 
 function basisSummary() {
   var b = V.basis;
-  if (b.scope === "window") return "estimated GPU energy (~) of leaf spans that nothing overlapped";
+  if (b.scope === "window") return "estimated GPU energy (~) of leaf spans that nothing overlapped, " +
+    "ranked only where the reported power changed inside every span (time resolution, not accuracy)";
   if (b.scope === "exclusive") return "measured " + DOMAIN[b.domain] + " energy, exclusive of children";
   return b.text;
 }
-function basisLine(box) {
+function shareText(rows) {
+  // the denominator as a number, so one ranked row at 100% cannot read as the whole run
+  var total = 0, n = 0;
+  rows.forEach(function (r) { if (r.ranked) { total += r.energy_j; n += 1; } });
+  if (!n) return "";
+  return "Share is of " + (V.basis.kind === "estimated" ? "~" : "") + fmtJ(total) + " J, the total of the " +
+    plural(n, "ranked row") + ", not of the whole run or of unranked rows. ";
+}
+function basisLine(box, rows) {
   if (V.fallback_reason) {
     var b = add(box, el("div", "banner"));
     add(b, el("strong", null, "Not ranked by energy. "));
@@ -337,7 +346,7 @@ function basisLine(box) {
     var p = add(box, el("div", "basis"));
     p.title = V.basis.text;
     add(p, el("strong", null, "Energy: "));
-    add(p, el("span", null, basisSummary() + ". Share is of the ranked rows. "));
+    add(p, el("span", null, basisSummary() + ". " + shareText(rows)));
     var link = add(p, el("button", "link", "How was this measured?"));
     link.addEventListener("click", function () { state.tab = "provenance"; render(); });
   }
@@ -406,7 +415,7 @@ function compactCell(c) {
 }
 
 function explorer(box) {
-  basisLine(box);
+  basisLine(box, V.paths);
   var tb = add(box, el("div", "toolbar"));
   var lab = add(tb, el("label", null, "Order "));
   var sel = add(lab, el("select"));
@@ -628,7 +637,7 @@ function showSpan(s) {
 
 // ---------------------------------------------------------------- operations
 function operations(box) {
-  basisLine(box);
+  basisLine(box, state.groupBy === "path" ? V.paths : V.operations);
   var tb = add(box, el("div", "toolbar"));
   var lab = add(tb, el("label", null, "Group by "));
   var sel = add(lab, el("select"));

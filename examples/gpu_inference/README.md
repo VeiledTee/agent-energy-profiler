@@ -1,16 +1,19 @@
 # Example 2: GPU-backed model inference
 
-Loads a model onto an NVIDIA GPU and generates text, one span per
-generation. By default the model is a synthetic decoder (12 transformer
+Loads a model onto an NVIDIA GPU and runs autoregressive decoding, one span
+per generation. By default the model is a synthetic decoder (12 transformer
 layers, width 1024, random weights) built locally with `torch.nn`: no
-download, no account. `--hf-model distilgpt2` uses a real Hugging Face model
-instead (needs `transformers` and a one-time download).
+download, no account. It is a GPU workload shaped like small-LLM decoding,
+not real inference: its output is meaningless token ids. `--hf-model
+distilgpt2` uses a real Hugging Face model instead (needs `transformers`
+and a one-time download). For a real model inside a checked workflow, see
+[local_rag](../local_rag/).
 
 ## Install
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install 'agent-energy-profiler[gpu]'      # with NVML bindings; or a clone or wheel
+.venv/bin/pip install "agent-energy-profiler[gpu] @ git+https://github.com/VeiledTee/agent-energy-profiler"   # with NVML bindings; or a clone or wheel
 .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu124
 .venv/bin/pip install transformers                      # only for --hf-model
 ```
@@ -48,7 +51,13 @@ generation on the development host.
 
 Same files as the other examples (`spans.jsonl`, `power.csv`,
 `spans_attributed.jsonl`, `session_summary.json`, `run.json`). Report from an
-RTX 4090 under WSL2 (abridged):
+RTX 4090 under WSL2 (abridged), synthetic decoder. It was recorded by an
+early version that read the GPU counter at every span boundary (today's
+`--mode direct`), which on this host lowers the counter
+(docs/NVML_COUNTER_VALIDATION.md); treat the values as an illustration of
+the report. A default run without a hardware report is `sampled`: the
+per-generation values are then estimates (`~`) and only the whole run is
+measured.
 
 ```
 MEASURED ENERGY (hardware counters; basis: root spans)

@@ -1,0 +1,14 @@
+{
+  "format": "agent_energy_profiler.power_meta",
+  "rapl_max_energy_range_uj": {},
+  "timeline": {
+    "counter_api": "nvmlDeviceGetTotalEnergyConsumption",
+    "counter_every_n_rows": null,
+    "counter_hz_effective": 0.0,
+    "counter_policy": "boundaries",
+    "power_api": "nvmlDeviceGetPowerUsage (driver-averaged board power)",
+    "power_hz": 10.0,
+    "row_timestamp": "time.time() taken before the row's reads"
+  },
+  "version": 2
+}

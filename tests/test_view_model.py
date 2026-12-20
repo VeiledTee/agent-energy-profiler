@@ -83,7 +83,12 @@ class TestAccounting(ViewCase):
 			self.assertFalse(p[parent]["ranked"])
 			self.assertIsNone(p[parent]["energy_j"])
 			self.assertIn("parent", p[parent]["notes"])
-		self.assertTrue(p[("agent:step", "tool:search")]["ranked"])
+		# the test timeline's power never changes, so the leaves' estimates are
+		# kept but not ranked (test_short_spans ranks leaves with power updates)
+		leaf = p[("agent:step", "tool:search")]
+		self.assertFalse(leaf["ranked"])
+		self.assertIsNotNone(leaf["energy_j"])
+		self.assertIn("limited", leaf["notes"])
 		# a parent's own estimate is kept, as an inclusive window value only
 		[est, _] = cells(view, "agent:step", "window")
 		self.assertEqual(est["kind"], "estimated")

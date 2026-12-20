@@ -1,5 +1,6 @@
 # examples/local_rag only; agent-energy-profiler itself needs none of these.
-# Install the profiler separately: pip install 'agent-energy-profiler[gpu]'
+# Install the profiler separately:
+#   pip install "agent-energy-profiler[gpu] @ git+https://github.com/VeiledTee/agent-energy-profiler"
 # (or, from a clone: pip install -e '.[gpu]').
 #
 # Pick the PyTorch build that matches your NVIDIA driver (pytorch.org).

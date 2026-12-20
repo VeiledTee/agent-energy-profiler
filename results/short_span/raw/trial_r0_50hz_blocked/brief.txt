@@ -1,0 +1,33 @@
+ENERGY SUMMARY (brief)
+  run        137.60 s (first span start to last span end), 9336 spans, 16 operations
+  mode       sampled (requested sampled, caller)
+  whole run  GPU          29,872.195 J measured (sampler counter, 140.64 s)
+             CPU package  n/a, not measured (no_counter)
+             DRAM         n/a, not measured (no_counter)
+
+Operations ranked by ESTIMATED GPU energy (~): 50 Hz sampled power integrated over each span,
+  not a counter measurement; leaf spans only, so nothing is counted twice
+    #  operation                    n     total       p50       p95    GPU J est.   share  notes
+    1  gpu:5000ms                   3   15.47 s    5.10 s    5.26 s    ~6,626.630   22.8%
+    2  gpu:2ms                   3000    6.41 s    2.0 ms    2.4 ms    ~2,567.198    8.8%  short
+    3  gpu:5ms                   1200    6.37 s    5.0 ms    6.4 ms    ~2,539.824    8.7%  short
+    4  gpu:50ms                   120    6.40 s   50.9 ms   53.6 ms    ~2,514.910    8.7%
+    5  gpu:200ms                   30    6.33 s  204.3 ms  209.6 ms    ~2,512.986    8.6%
+    6  gpu:500ms                   12    6.39 s  509.8 ms  516.2 ms    ~2,509.805    8.6%
+    7  gpu:2000ms                   3    6.29 s    2.04 s    2.22 s    ~2,505.525    8.6%
+    8  gpu:20ms                   300    6.31 s   19.8 ms   22.6 ms    ~2,496.170    8.6%  short
+    9  cpu:5000ms                   3   14.69 s    4.89 s    4.93 s      ~861.791    3.0%
+   10  cpu:200ms                   30    5.97 s  197.0 ms  213.5 ms      ~567.626    2.0%
+  ... 6 more operations in the full report
+  share: of the ranked operations' GPU J only. ~ marks an estimate.
+  short: spans shorter than the 20.0 ms power sampling interval; their estimates are
+    interpolated, not observed
+
+Coverage per span
+  GPU:         0 of 9336 measured, 9336 estimated (not measured: not_read_by_mode x9336)
+  CPU package: 0 of 9336 measured (not measured: no_counter x9336)
+Device-level: energy covers every process on each device and is assigned to
+  operations by time window. A large share shows where energy was used, not that
+  an operation is inefficient: judge that with its output, throughput and workload.
+Full report: agent-energy-profiler report build/short_span/raw/trial_r0_50hz_blocked/attributed
+  its warnings: ESTIMATES_PRESENT, DOMAIN_UNAVAILABLE, SPAN_ESTIMATES_ONLY

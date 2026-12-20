@@ -28,8 +28,9 @@ pip install '.[gpu]'          # [gpu] adds NVIDIA counters; plain `pip install .
 ```
 
 Linux (or WSL2) and Python 3.9 or later are required. The clone is for the
-example's files; the package alone installs from PyPI with
-`pip install "agent-energy-profiler[gpu]"`.
+example's files; the package alone (not on PyPI yet) installs from GitHub
+with
+`pip install "agent-energy-profiler[gpu] @ git+https://github.com/VeiledTee/agent-energy-profiler"`.
 
 ## 2. Instrument the agent
 

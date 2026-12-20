@@ -96,7 +96,7 @@ class TestImportsTouchNoHardware(unittest.TestCase):
 		self.assertEqual(result["before"], [])
 		self.assertIn("nvmlInit", result["calls"])
 		self.assertTrue(any(c.startswith("glob:") for c in result["calls"]))
-		self.assertEqual(result["header"][:3], ["t", "gpu0_w", "gpu0_energy_mj"])
+		self.assertEqual(result["header"][:4], ["t", "t_mono_ns", "gpu0_w", "gpu0_energy_mj"])
 
 	def test_init_is_idempotent(self):
 		result = run("""
@@ -127,7 +127,7 @@ class TestImportsTouchNoHardware(unittest.TestCase):
 				lines = f.read().splitlines()
 			with open(out + ".meta.json") as f:
 				meta = json.load(f)
-		self.assertEqual(lines[0].split(",")[:3], ["t", "gpu0_w", "gpu0_energy_mj"])
+		self.assertEqual(lines[0].split(",")[:4], ["t", "t_mono_ns", "gpu0_w", "gpu0_energy_mj"])
 		self.assertGreaterEqual(len(lines), 3)
 		self.assertEqual(meta["format"], "agent_energy_profiler.power_meta")
 		self.assertIsInstance(meta["rapl_max_energy_range_uj"], dict)

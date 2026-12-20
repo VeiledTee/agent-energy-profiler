@@ -46,8 +46,9 @@ try:
 	from opentelemetry import context as _otel_context
 	from opentelemetry import trace as _otel_trace
 except ImportError as e:  # pragma: no cover - exercised in the no-extra wheel test
-	raise ImportError("agent_energy_profiler.otel needs OpenTelemetry: "
-	                  "pip install 'agent-energy-profiler[otel]'") from e
+	raise ImportError("agent_energy_profiler.otel needs OpenTelemetry: pip install "
+	                  "\"agent-energy-profiler[otel] @ "
+	                  "git+https://github.com/VeiledTee/agent-energy-profiler\"") from e
 
 from . import __version__
 from . import measurement as m

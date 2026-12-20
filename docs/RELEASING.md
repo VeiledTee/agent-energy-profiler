@@ -230,7 +230,13 @@ before (see below).
 2. The changelog says what was added, what was fixed and whether any
    measurement behaviour changed. A semantic change also goes into the
    `docs/PROVENANCE.md` change log.
-3. Steps 1–4 above.
+3. **First PyPI release only:** until then the README, the examples, the
+   OpenTelemetry guide and the missing-extra hints (`cli.INSTALL_SOURCE`,
+   `otel.py`, `visualize.py`) install from GitHub, and
+   `tests/test_release.py` requires that. Once the version is on PyPI,
+   switch them to `pip install agent-energy-profiler` (`grep -rn
+   "git+https" README.md docs examples src tests`).
+4. Steps 1–4 above.
 
 ## What earlier commits contain
 

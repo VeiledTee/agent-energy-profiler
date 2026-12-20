@@ -38,6 +38,7 @@ import sys
 
 from . import accounting
 from . import attribution as v1
+from . import clocks
 from . import measurement as m
 from . import schema_v2
 from ._compat import sum  # 3.12 float summation on every Python (see _compat)
@@ -87,13 +88,44 @@ def _samples_in(series_list, names, t0, t1):
 	return out
 
 
-class Timeline:
-	"""The hardware timeline, prepared once (see attribution.py M1.5)."""
+def _load_clock_meta(path):
+	"""The sidecar's `clock` block (sampler sidecar v3), or None."""
+	try:
+		with open(path) as f:
+			meta = json.load(f)
+	except (OSError, ValueError):
+		return None
+	if not isinstance(meta, dict) or meta.get("format") != v1.POWER_META_FORMAT:
+		return None
+	clock = meta.get("clock")
+	return clock if isinstance(clock, dict) else None
 
-	def __init__(self, power_path, meta_path=None):
-		self.ts, gpus, rapls, gpu_energy = v1.load_power(power_path)
+
+class Timeline:
+	"""The hardware timeline, prepared once (see attribution.py M1.5).
+
+	span_clock is the spans' recorded `clock` block (session_start), or None.
+	The timeline is aligned on the monotonic clock when the spans and the
+	sampler declare the same monotonic domain (clocks.choose), otherwise on
+	the wall clock as before. `ts` is the axis every window lookup uses;
+	`ts_wall` keeps the wall-clock stamps for display. Raises ValueError when
+	the two declare clocks that cannot be compared.
+	"""
+
+	def __init__(self, power_path, meta_path=None, span_clock=None):
+		ts_wall, gpus, rapls, gpu_energy = v1.load_power(power_path)
 		meta_path = meta_path or v1.power_meta_path(power_path)
 		ranges = v1.load_power_meta(meta_path)
+		#: the sampler's clock provenance (sidecar v3); None before it existed
+		self.clock = _load_clock_meta(meta_path)
+		present, mono_ns = clocks.load_column(power_path)
+		problem = clocks.column_problem(present, mono_ns, len(ts_wall))
+		#: None for a recording that declares no clocks on either side (read
+		#: exactly as before), else {"clock", "domain", "reason"}
+		self.alignment = clocks.choose(span_clock, self.clock, problem)
+		self.monotonic = (self.alignment or {}).get("clock") == clocks.MONOTONIC
+		self.ts_wall = ts_wall
+		self.ts = [v / 1e9 for v in mono_ns] if self.monotonic else ts_wall
 		#: what the sampler declared it read (sidecar v2); None for timelines
 		#: written before Milestone 5, which read the counter on every row
 		self.timeline_meta = _load_timeline_meta(meta_path)
@@ -114,7 +146,40 @@ class Timeline:
 		                    [v1.prepare_rapl(self.ts, v, None) for v in gpu_energy.values()])
 		self.gpu_power = [v1.usable_samples(self.ts, w) for w in gpus.values()]
 		self.window = v1.coverage_window(self.ts)
-		self.backward_steps = len(v1.backward_steps(self.ts))
+		#: on the wall clock always: how often time synchronisation stepped it
+		#: back. Under monotonic alignment it no longer moves any window.
+		self.backward_steps = len(v1.backward_steps(ts_wall))
+
+	@property
+	def wall_steps_matter(self):
+		"""Whether the wall clock's backward steps move span windows."""
+		return bool(self.backward_steps) and not self.monotonic
+
+	def span_window(self, span):
+		"""A span's (start, end) on this timeline's axis, (None, None) if unknown.
+
+		Under monotonic alignment a span without monotonic stamps cannot be
+		placed: mixing it in on the wall clock would compare two clocks.
+		"""
+		if self.monotonic:
+			return clocks.span_monotonic(span)
+		return span.get("start_unix_s"), span.get("end_unix_s")
+
+	def check_span(self, span):
+		"""Raise ValueError for a span this timeline cannot place."""
+		if self.monotonic and span.get("start_unix_s") is not None \
+				and clocks.span_monotonic(span)[0] is None:
+			raise ValueError(
+				f"span {span.get('span_id')!r} ({span.get('name')!r}) has no monotonic "
+				f"timestamps, but the run is aligned on the monotonic clock: the file mixes "
+				f"timestamps of different kinds, so no energy is attributed")
+
+	def wall_at(self, t):
+		"""The wall-clock stamp of the row at axis time t (display only)."""
+		if not self.monotonic:
+			return t
+		i = bisect.bisect_left(self.ts, t)
+		return self.ts_wall[min(i, len(self.ts_wall) - 1)] if self.ts_wall else None
 
 	def covers(self, t0, t1):
 		return (self.window is not None and t0 is not None and t1 is not None
@@ -164,9 +229,16 @@ class Timeline:
 			return dict(base, energy_j=None, status=m.UNAVAILABLE,
 			            reason="insufficient_samples" if self.gpu_energy_raw else "no_counter")
 		(t0, e0, s0), (t1, e1, s1) = reads[0], reads[-1]
-		out = dict(base, start_unix_s=t0, end_unix_s=t1, duration_s=t1 - t0,
-		           brackets_all_spans=(span_t0 is not None and span_t1 is not None
-		                               and t0 <= span_t0 and t1 >= span_t1))
+		brackets = (span_t0 is not None and span_t1 is not None
+		            and t0 <= span_t0 and t1 >= span_t1)
+		if self.monotonic:
+			# span_t0/span_t1 are monotonic too; the wall stamps are for display
+			out = dict(base, start_unix_s=self.wall_at(t0), end_unix_s=self.wall_at(t1),
+			           start_monotonic_s=t0, end_monotonic_s=t1, duration_s=t1 - t0,
+			           brackets_all_spans=brackets)
+		else:
+			out = dict(base, start_unix_s=t0, end_unix_s=t1, duration_s=t1 - t0,
+			           brackets_all_spans=brackets)
 		if s0 != s1:
 			return dict(out, energy_j=None, status=m.INVALID, reason="counter_discontinuity")
 		return dict(out, energy_j=(e1 - e0) / 1000.0, status=m.MEASURED, reason=None)
@@ -259,13 +331,20 @@ def _total(energy):
 
 
 def _uncovered(span, timeline):
-	return (timeline is not None and span.get("start_unix_s") is not None
-	        and not timeline.covers(span["start_unix_s"], span["end_unix_s"]))
+	if timeline is None or span.get("start_unix_s") is None:
+		return False
+	return not timeline.covers(*timeline.span_window(span))
 
 
-def _uncovered_error(n_uncovered, n_spans):
+def _uncovered_error(n_uncovered, n_spans, timeline=None):
+	# a message only: which spans are refused is unchanged
+	steps = getattr(timeline, "backward_steps", 0)
+	cause = (f" The timeline's wall clock stepped backwards {steps} time(s) during the "
+	         f"run, which moves spans outside it; the energy windows of this run are "
+	         f"unreliable." if steps and getattr(timeline, "wall_steps_matter", True)
+	         else "")
 	return ValueError(f"{n_uncovered} of {n_spans} spans fall outside the hardware "
-	                  f"timeline; no energy is attributed. Use allow_uncovered to "
+	                  f"timeline; no energy is attributed.{cause} Use allow_uncovered to "
 	                  f"mark them not_covered.")
 
 
@@ -275,7 +354,8 @@ def attribute_one(span, timeline=None):
 	s = dict(span)
 	energy = dict(s.get("energy") or {})
 	estimates = dict(s.get("estimates") or {})
-	t0, t1 = s.get("start_unix_s"), s.get("end_unix_s")
+	t0, t1 = (timeline.span_window(s) if timeline is not None
+	          else (s.get("start_unix_s"), s.get("end_unix_s")))
 	if timeline is None:
 		for domain in ("cpu_package", "dram", "cpu_core"):
 			energy.setdefault(domain, _unavailable(domain, "no_counter"))
@@ -304,10 +384,13 @@ def attribute_spans(spans, timeline=None, resolution=None, allow_uncovered=False
 	uncovered spans unless allow_uncovered, in which case their timeline
 	domains are not_covered. `attribute_file` streams instead."""
 	spans = list(spans)
+	if timeline is not None:
+		for s in spans:
+			timeline.check_span(s)
 	if not allow_uncovered:
 		n = sum(1 for s in spans if _uncovered(s, timeline))
 		if n:
-			raise _uncovered_error(n, len(spans))
+			raise _uncovered_error(n, len(spans), timeline)
 	return accounting.annotate([attribute_one(s, timeline) for s in spans])
 
 
@@ -323,18 +406,17 @@ def attribute_file(spans_path, out_path, timeline=None, resolution=None,
 	attribute_spans + accounting.summarize path.
 	"""
 	nodes, n_uncovered = [], 0
-	t_min = t_max = None
+	bounds = _Bounds(timeline)
 	for span in schema_v2.iter_records(spans_path, resolution):
+		if timeline is not None:
+			timeline.check_span(span)
 		if _uncovered(span, timeline):
 			n_uncovered += 1
 		row = attribute_one(span, timeline)
 		nodes.append(accounting.compact(row))
-		if row.get("start_unix_s") is not None:
-			t_min = row["start_unix_s"] if t_min is None else min(t_min, row["start_unix_s"])
-		if row.get("end_unix_s") is not None:
-			t_max = row["end_unix_s"] if t_max is None else max(t_max, row["end_unix_s"])
+		bounds.add(row)
 	if n_uncovered and not allow_uncovered:
-		raise _uncovered_error(n_uncovered, len(nodes))
+		raise _uncovered_error(n_uncovered, len(nodes), timeline)
 
 	index = accounting.Index(nodes)
 	builder = accounting.SummaryBuilder()
@@ -344,21 +426,68 @@ def attribute_file(spans_path, out_path, timeline=None, resolution=None,
 			row["accounting"] = index.account(i)
 			f.write(json.dumps(row) + "\n")
 			builder.add(row)
-	return builder.result(_window_from_bounds(t_min, t_max, timeline, resolution))
+	return builder.result(bounds.window(timeline, resolution))
+
+
+class _Bounds:
+	"""Earliest start and latest end of the spans, on the wall clock and, under
+	monotonic alignment, on the monotonic clock too."""
+
+	def __init__(self, timeline):
+		self.timeline = timeline
+		self.wall = [None, None]
+		self.axis = [None, None]
+
+	@staticmethod
+	def _extend(pair, t0, t1):
+		if t0 is not None:
+			pair[0] = t0 if pair[0] is None else min(pair[0], t0)
+		if t1 is not None:
+			pair[1] = t1 if pair[1] is None else max(pair[1], t1)
+
+	def add(self, span):
+		self._extend(self.wall, span.get("start_unix_s"), span.get("end_unix_s"))
+		if self.timeline is not None and self.timeline.monotonic:
+			self._extend(self.axis, *self.timeline.span_window(span))
+
+	def window(self, timeline, resolution):
+		if timeline is not None and timeline.monotonic:
+			return _window_from_bounds(self.axis[0], self.axis[1], timeline, resolution,
+			                           wall=tuple(self.wall))
+		return _window_from_bounds(self.wall[0], self.wall[1], timeline, resolution)
+
+
+def whole_window(timeline, unix, mono_ns, resolution):
+	"""(window, run counter) over one interval known on both clocks: a whole
+	program (`agent-energy-profiler run`) or a session without spans.
+
+	unix is (start, end) from time.time(); mono_ns is (start, end) from
+	time.monotonic_ns() in a process of this host. The run counter is None for
+	a timeline that does not declare what it read.
+	"""
+	if timeline.monotonic:
+		t0, t1 = (None if v is None else v / 1e9 for v in mono_ns)
+		window = _window_from_bounds(t0, t1, timeline, resolution, wall=tuple(unix))
+	else:
+		t0, t1 = unix
+		window = _window_from_bounds(t0, t1, timeline, resolution)
+	counter = timeline.run_counter(t0, t1) if timeline.timeline_meta is not None else None
+	return window, counter
 
 
 def session_window(spans, timeline, resolution):
 	"""Whole-session window energy from the timeline (independent of spans)."""
 	if timeline is None:
 		return None
-	starts = [s["start_unix_s"] for s in spans if s.get("start_unix_s") is not None]
-	ends = [s["end_unix_s"] for s in spans if s.get("end_unix_s") is not None]
-	if not starts or not ends:
-		return None
-	return _window_from_bounds(min(starts), max(ends), timeline, resolution)
+	bounds = _Bounds(timeline)
+	for s in spans:
+		bounds.add(s)
+	return bounds.window(timeline, resolution)
 
 
-def _window_from_bounds(t0, t1, timeline, resolution):
+def _window_from_bounds(t0, t1, timeline, resolution, wall=None):
+	"""The whole window [t0, t1] on the timeline's axis. Under monotonic
+	alignment `wall` gives the same bounds on the wall clock, for display."""
 	if timeline is None or t0 is None or t1 is None:
 		return None
 	resolution = resolution or m.Resolution.unknown()
@@ -373,6 +502,10 @@ def _window_from_bounds(t0, t1, timeline, resolution):
 			"cpu_package": timeline.rapl_domain("cpu_package", t0, t1),
 			"dram": timeline.rapl_domain("dram", t0, t1),
 		}
+	if timeline.monotonic:
+		w0, w1 = wall or (None, None)
+		return {"start_unix_s": w0, "end_unix_s": w1, "clock": clocks.MONOTONIC,
+		        "start_monotonic_s": t0, "end_monotonic_s": t1, "domains": domains}
 	return {"start_unix_s": t0, "end_unix_s": t1, "domains": domains}
 
 
@@ -416,7 +549,8 @@ def attribute_run(spans, out_dir, power="", power_meta="", resolution_report="",
 		resolution = m.Resolution.from_dict(header["config"].get("resolution"))
 	else:
 		resolution = m.Resolution.unknown()
-	timeline = Timeline(power, power_meta or None) if power else None
+	timeline = (Timeline(power, power_meta or None,
+	                     span_clock=(header or {}).get("clock")) if power else None)
 
 	os.makedirs(out_dir, exist_ok=True)
 	out_path = os.path.join(out_dir, "spans_attributed.jsonl")
@@ -434,13 +568,27 @@ def attribute_run(spans, out_dir, power="", power_meta="", resolution_report="",
 			"rapl_columns_without_range": timeline.n_rapl_columns_without_range,
 		},
 	})
+	if header and "clock_rate" in header:
+		# only for recordings that took the first observation, so earlier ones
+		# summarise byte for byte as before. Detection only: no value above
+		# is changed by it (clocks.rate_assessment)
+		end = schema_v2.session_end_record(spans)
+		summary["clock_rate"] = clocks.rate_assessment(
+			(header.get("clock_rate") or {}).get("start"),
+			((end or {}).get("clock_rate") or {}).get("end") if end else None,
+			domain=clocks.domain_of(header.get("clock")))
+	if timeline is not None and timeline.alignment is not None:
+		# only for recordings that declare their clocks, so earlier ones
+		# summarise byte for byte as before
+		summary["timeline"]["alignment"] = timeline.alignment
 	# Milestone 5, only for timelines that declare what they read (sidecar
 	# v2), so earlier artifacts attribute exactly as before.
 	if timeline is not None and timeline.timeline_meta is not None:
 		summary["timeline"]["declared"] = timeline.timeline_meta
 		window = summary.get("window") or {}
-		summary["run_counter"] = timeline.run_counter(window.get("start_unix_s"),
-		                                              window.get("end_unix_s"))
+		key = "monotonic" if timeline.monotonic else "unix"
+		summary["run_counter"] = timeline.run_counter(window.get(f"start_{key}_s"),
+		                                              window.get(f"end_{key}_s"))
 		summary["counter_intervals"] = timeline.counter_intervals()
 	with open(os.path.join(out_dir, "session_summary.json"), "w") as f:
 		json.dump(summary, f, indent=2)

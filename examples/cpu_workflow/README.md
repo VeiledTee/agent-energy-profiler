@@ -7,8 +7,8 @@ serialise), each a span, all inside one `pipeline:run` span.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install agent-energy-profiler            # or a clone or wheel
-.venv/bin/pip install 'agent-energy-profiler[gpu]'     # with NVML bindings
+.venv/bin/pip install "agent-energy-profiler @ git+https://github.com/VeiledTee/agent-energy-profiler"        # or a clone or wheel
+.venv/bin/pip install "agent-energy-profiler[gpu] @ git+https://github.com/VeiledTee/agent-energy-profiler"   # with NVML bindings
 ```
 
 ## Run
@@ -42,7 +42,15 @@ python examples/cpu_workflow/workflow.py
 | `session_summary.json` | totals, window measurement, per-label rollups |
 | `run.json` | the command, exit code and whole-program energy |
 
-Report from an RTX 4090 under WSL2 (abridged; your numbers will differ):
+Report from an RTX 4090 under WSL2 (abridged; your numbers will differ).
+It was recorded by an early version that read the GPU counter at every
+span boundary (what `--mode direct` does now), so its per-span GPU values
+are measured. With the default mode and no hardware report saying those
+reads are harmless, a current run is `sampled`: per-span GPU values are
+estimates (`~`, in an `est. gpu J` column), and spans as short as these are
+`limited` in the brief summary. On this host frequent counter reads lower
+the counter (docs/NVML_COUNTER_VALIDATION.md), so read the GPU values below
+as an illustration of the report, not as reference values:
 
 ```
 MEASURED ENERGY (hardware counters; basis: root spans)

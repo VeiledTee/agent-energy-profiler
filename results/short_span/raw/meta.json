@@ -1,0 +1,59 @@
+{
+  "args": {
+    "out": "build/short_span/raw",
+    "reps": 3,
+    "hz": [
+      10.0,
+      50.0
+    ],
+    "durations": [
+      0.002,
+      0.005,
+      0.02,
+      0.05,
+      0.2,
+      0.5,
+      2.0,
+      5.0
+    ],
+    "seed": 20261124,
+    "idle_max_w": 40.0,
+    "max_temp_c": 83,
+    "rest_s": 3.0,
+    "parts": [
+      "overhead",
+      "sampler",
+      "cadence",
+      "trials"
+    ]
+  },
+  "profiler_version": "0.5.0",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 4090",
+    "driver_version": "610.88",
+    "power_limit_mw": 450000
+  },
+  "host": {
+    "platform": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "cpu": "x86_64"
+  },
+  "idle_check": {
+    "median_w": 31.112000000000002,
+    "min_w": 30.904,
+    "max_w": 31.31,
+    "pstates": [
+      8
+    ],
+    "n": 50
+  },
+  "started_unix_s": 1795542954.2593098,
+  "torch": "2.14.1+cu130",
+  "calibration": {
+    "matrix": 2048,
+    "dtype": "float16",
+    "s_per_matmul": 0.00011167742975521833,
+    "s_per_hash": 2.3428166503435932e-07
+  },
+  "finished_unix_s": 1795544815.003468
+}

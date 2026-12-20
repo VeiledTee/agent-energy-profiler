@@ -86,12 +86,20 @@ def cmd_sample(args, rest):
 # agent-energy-profiler run
 # --------------------------------------------------------------------------
 
+#: Where extras are installed from while the package is not on PyPI.
+INSTALL_SOURCE = "git+https://github.com/VeiledTee/agent-energy-profiler"
+
+
+def _pip_install(extra):
+	"""The pip command that adds an extra (stderr hints only)."""
+	return f'pip install "agent-energy-profiler[{extra}] @ {INSTALL_SOURCE}"'
+
+
 def _no_gpu_hint():
 	"""Why `run` found no GPU counter and what to do (stderr only; nothing recorded)."""
 	import importlib.util
 	if importlib.util.find_spec("pynvml") is None:
-		return ("For an NVIDIA GPU, install the gpu extra: "
-		        "pip install 'agent-energy-profiler[gpu]'.")
+		return f"For an NVIDIA GPU, install the gpu extra: {_pip_install('gpu')}."
 	return f"NVML found no GPU with a readable energy counter; `{PROG} validate` shows why."
 
 
@@ -105,7 +113,7 @@ def _gpu_reading(reader):
 
 
 def cmd_run(args, rest):
-	from . import attribution_v2, report
+	from . import attribution_v2, clocks, report
 	from . import measurement as m
 	from .sampling import Sampler
 
@@ -171,24 +179,25 @@ def cmd_run(args, rest):
 		sampler.start()
 	try:
 		gpu_start = _gpu_reading(reader)
-		start_unix, start_mono = time.time(), time.monotonic()
+		start_unix, start_mono = time.time(), time.monotonic_ns()
 		proc = subprocess.run(command, env=env)
-		end_mono, end_unix = time.monotonic(), time.time()
+		end_mono, end_unix = time.monotonic_ns(), time.time()
 		gpu_end = _gpu_reading(reader)
 	finally:
 		sampler_exit = sampler.stop() if sampler is not None else None
 		if reader is not None:
 			reader.stop()
 
-	duration = end_mono - start_mono
+	duration = (end_mono - start_mono) / 1e9
 	gpu = (m.gpu_in_band(gpu_start, gpu_end, duration, resolution) if reader is not None
 	       else m.unavailable_gpu("disabled" if args.gpu == "off" else "no_counter"))
 	window = run_counter = None
 	if sampler is not None:
-		tl = attribution_v2.Timeline(power_file)
-		window = attribution_v2._window_from_bounds(start_unix, end_unix, tl, resolution)
-		if tl.timeline_meta is not None:
-			run_counter = tl.run_counter(start_unix, end_unix)
+		# this process's clocks against the sampler's: monotonic when they
+		# share a domain (clocks.py)
+		tl = attribution_v2.Timeline(power_file, span_clock=clocks.provenance())
+		window, run_counter = attribution_v2.whole_window(
+			tl, (start_unix, end_unix), (start_mono, end_mono), resolution)
 	instrumented = os.path.exists(spans_file)
 	run = {
 		"aep_run_version": 2,
@@ -446,7 +455,7 @@ def cmd_otel_export(args, rest):
 		from opentelemetry.sdk.resources import Resource
 	except ImportError as e:
 		hint = "agent-energy-profiler[otel]"
-		print(f"{PROG} otel-export: {e}" + ("" if hint in str(e) else f" (pip install '{hint}')"),
+		print(f"{PROG} otel-export: {e}" + ("" if hint in str(e) else f" ({_pip_install('otel')})"),
 		      file=sys.stderr)
 		return 2
 	from . import report
@@ -465,7 +474,7 @@ def cmd_otel_export(args, rest):
 			from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 		except ImportError:
 			print(f"{PROG} otel-export: --endpoint needs the OTLP exporter: "
-			      "pip install 'agent-energy-profiler[otlp]'", file=sys.stderr)
+			      f"{_pip_install('otlp')}", file=sys.stderr)
 			return 2
 		exporter = OTLPSpanExporter(endpoint=args.endpoint)
 		where = args.endpoint

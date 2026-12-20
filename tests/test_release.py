@@ -154,7 +154,10 @@ class TestReleaseMetadata(unittest.TestCase):
 		self.assertTrue(any(re.match(REPO_FILE, t) for t in targets))
 		for target in targets:
 			self.assertRegex(target, r"^(https://|#)", target)
-		self.assertIn("pip install agent-energy-profiler\n", read("README.md"))
+		# until the package is on PyPI, GitHub is the documented install source
+		self.assertIn('pip install "agent-energy-profiler @ '
+		              'git+https://github.com/VeiledTee/agent-energy-profiler"\n', read("README.md"))
+		self.assertNotIn("pip install agent-energy-profiler\n", read("README.md"))
 
 	def test_citation_names_the_licence_and_repository_of_pyproject(self):
 		citation = read("CITATION.cff")

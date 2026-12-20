@@ -21,14 +21,33 @@ Ranking rules:
     covers a span's whole window and has no exclusive form, so only leaf
     spans that no other span overlapped are ranked by estimate; an
     operation with child spans is listed, not ranked.
+  * Ranking eligibility of an estimate is a check of temporal information,
+    not of accuracy: an estimate is ranked only when the GPU's reported power
+    changed at least once inside every span of the operation (read from the
+    power timeline; a reading equal to the one before it is not a change).
+    Without such a change the timeline has no reading of the span's own
+    power (docs/SHORT_SPANS.md); the operation is listed with its summed
+    estimate (~) and `limited`, not ranked. That does not mean the estimate
+    is wrong (a steady load can give a useful one), and passing does not
+    mean it is right (averaged power lags the load). When the timeline is
+    missing, unreadable or not the one attributed, eligibility cannot be
+    checked: the estimates are listed as `unverified`, not ranked. So are
+    they when the timeline's wall clock stepped backwards: spans and readings
+    are matched by wall-clock time, so which readings fell inside a span is
+    then not known.
   * A span that overlapped other recorded work (`shared`) has no exclusive
     energy: device energy cannot be split between concurrent spans.
   * Energy is device-level. A ranking says where energy was used while an
     operation ran, not which operation is inefficient.
 """
 
+import bisect
+import csv
+import os
 import textwrap
 
+from . import attribution as _v1
+from . import clocks
 from . import report as _report
 from .report import _reasons_text, _s
 
@@ -45,8 +64,18 @@ LEGEND = {
 	"partial": "partial: some spans have no value (reason given); a sum over the others "
 	           "would understate the operation, so it is not ranked",
 	"none": "none: no span of the operation has a value on this basis",
-	"short": "short: spans shorter than the {interval} power sampling interval; their "
-	         "estimates are interpolated, not observed",
+	"limited": "limited: during these spans the GPU's reported power never changed (no new "
+	           "value was reported, or no reading was taken), so the timeline has no reading of "
+	           "their own power and the estimate (~) is not ranked. This is a check of time "
+	           "resolution, not of accuracy: the estimate is kept and may be close (a steady "
+	           "load, or many back-to-back runs), and ranked estimates are not validated either",
+	"unverified": "unverified: whether the GPU's reported power changed inside these spans "
+	              "could not be checked (reason in the note), so the estimate (~) is kept but "
+	              "not ranked",
+	"short": "short: spans shorter than the {interval} power sampling interval; each "
+	         "estimate is one power reading (the first at or after the span's start) "
+	         "times the span's duration, so it reflects when and how long the span ran, "
+	         "not what it did",
 	"quantised": "quantised: spans shorter than the GPU counter's update interval; their "
 	             "values are quantised and may not represent the span (not ranked when "
 	             "all are)",
@@ -60,6 +89,8 @@ REASONS = {
 	"shared": "overlapped other recorded work (shared)",
 	"parent": "have child spans, and an estimate covers the children too (parent)",
 	"quantised": "have values only below the counter's update interval (quantised)",
+	"limited": "have spans during which the GPU's reported power never changed (limited)",
+	"unverified": "have estimates whose power timeline could not be checked (unverified)",
 	"partial": "lack a value for some spans (partial)",
 	"none": "have no value on this basis (none)",
 }
@@ -76,6 +107,77 @@ def _sample_interval(rep):
 	timeline = meas.get("timeline_declared") or meas.get("timeline") or {}
 	hz = timeline.get("power_hz")
 	return 1.0 / hz if hz else None
+
+
+def _power_updates(rep):
+	"""(update times per GPU power column, None) or (None, why unverified).
+
+	An update is a reading that differs from the column's previous reading:
+	the moment a new power value is known to have been reported. It is read
+	from the timeline itself, so neither the sampler's rate nor an assumed
+	hardware update interval enters it. Any doubt that the file is the
+	timeline the estimates came from gives (None, reason)."""
+	src = rep["source"]
+	if src.get("schema") != 2 or src.get("attributed_on_the_fly"):
+		return None, "no attributed timeline"
+	summary = _report._sidecar(src["path"], "session_summary.json") or {}
+	timeline = summary.get("timeline") or {}
+	declared = timeline.get("power_file")
+	if not declared:
+		return None, "no timeline recorded"
+	monotonic = (timeline.get("alignment") or {}).get("clock") == clocks.MONOTONIC
+	if timeline.get("backward_steps") and not monotonic:
+		# spans and readings are matched by wall-clock time: across a step,
+		# "inside the span" is not known (TIMELINE_CLOCK_STEP)
+		return None, "timeline clock stepped backwards"
+	samples = timeline.get("samples")
+	# the recorded path; for a moved run, the same file name beside the spans,
+	# but only when the recorded sample count can confirm it is the same file
+	paths = [declared]
+	if samples is not None:
+		paths.append(os.path.join(os.path.dirname(src["path"]), os.path.basename(declared)))
+	for path in paths:
+		if not os.path.isfile(path):
+			continue
+		try:
+			ts, gpus, _, _ = _v1.load_power(path)
+			present, mono_ns = clocks.load_column(path) if monotonic else (False, [])
+		except (OSError, ValueError, IndexError, csv.Error):
+			return None, "timeline unreadable"
+		if samples is not None and len(ts) != samples:
+			return None, "timeline differs from the one attributed"
+		if not gpus:
+			return None, "no GPU power column"
+		if monotonic:
+			# the clock the spans were matched on (attribution checked it)
+			if clocks.column_problem(present, mono_ns, len(ts)):
+				return None, "timeline monotonic stamps unusable"
+			ts = [v / 1e9 for v in mono_ns]
+		cols = _Updates()
+		cols.monotonic = monotonic
+		for values in gpus.values():
+			tt, vv = _v1.usable_samples(ts, values)
+			cols.append(sorted(tt[i] for i in range(1, len(tt)) if vv[i] != vv[i - 1]))
+		return cols, None
+	return None, "timeline not found"
+
+
+class _Updates(list):
+	"""Power-update times per GPU column; `monotonic` says on which clock."""
+	monotonic = False
+
+
+def _n_limited(det, updates):
+	"""How many of the operation's estimated spans saw no power update on
+	some GPU."""
+	n = 0
+	windows = (det["estimate_windows_monotonic"] if getattr(updates, "monotonic", False)
+	           else det["estimate_windows"])
+	for t0, t1 in windows:
+		if t0 is None or t1 is None or any(
+				bisect.bisect_right(u, t1) - bisect.bisect_left(u, t0) < 1 for u in updates):
+			n += 1
+	return n
 
 
 def _value(op, det, basis, v1_overlap):
@@ -97,7 +199,7 @@ def _all_quantised(det, basis):
 	return basis == ("gpu", "measured") and det["below_resolution"] >= det["n"]
 
 
-def _notes(op, det, basis, v1_overlap, interval, value):
+def _notes(op, det, basis, v1_overlap, interval, value, limited=None, unverified=None):
 	"""Short tags (see LEGEND) saying why a row is unranked or needs care."""
 	notes = []
 	if value is None:
@@ -119,7 +221,11 @@ def _notes(op, det, basis, v1_overlap, interval, value):
 				notes.append(f"partial {without}/{det['n']} ({reasons})")
 			else:
 				notes.append(f"none ({reasons})")
-	if basis == ("gpu", "estimated") and interval:
+	if unverified:
+		notes.append(f"unverified ({unverified})")
+	elif limited:
+		notes.append("limited" if limited >= det["n"] else f"limited {limited}/{det['n']}")
+	elif basis == ("gpu", "estimated") and interval:
 		if det["estimate_min_s"] is not None and det["estimate_min_s"] < interval:
 			notes.append("short")
 	if basis == ("gpu", "measured") and det["below_resolution"]:
@@ -143,8 +249,7 @@ def _fallback_reason(rep, acc, rows, v1_overlap, basis):
 	# each row's own reason, so the summary never names one cause for all
 	tags = {}
 	for r in rows:
-		tag = "quantised" if r["energy_j"] is not None else next(
-			(n.split(" ")[0] for n in r["notes"] if n.split(" ")[0] in REASONS), None)
+		tag = next((n.split(" ")[0] for n in r["notes"] if n.split(" ")[0] in REASONS), None)
 		if tag is None:
 			tags = None
 			break
@@ -224,10 +329,13 @@ def _coverage(rep, acc):
 	return out
 
 
-def _rows(ops, acc, basis, v1_overlap, interval):
+def _rows(ops, acc, basis, v1_overlap, interval, evidence=(None, "not checked")):
 	"""One row per operation (report.operations of `acc`), ranked on `basis`
 	first, then the rest by total time. The view model calls this for
-	hierarchy paths too, with the label-level basis."""
+	hierarchy paths too, with the label-level basis. `evidence`: the
+	(updates, reason) of _power_updates(); without updates, estimates are
+	listed as unverified, never ranked."""
+	updates, why_unverified = evidence
 	# with nothing comparable but estimates present, notes still explain the
 	# estimates (shared, parent)
 	note_basis = basis or (("gpu", "estimated") if acc.estimate_only_gpu else None)
@@ -238,13 +346,21 @@ def _rows(ops, acc, basis, v1_overlap, interval):
 		secondary = None
 		if basis and basis[0] == "gpu":
 			secondary = _value(op, det, ("cpu_package", "measured"), v1_overlap)
+		limited = unverified = None
+		if value is not None and basis == ("gpu", "estimated"):
+			if updates is None:
+				unverified = why_unverified or "not checked"
+			else:
+				limited = _n_limited(det, updates)
 		rows.append({
 			"operation": op["operation"], "n": det["n"], "n_not_ok": op["n_not_ok"],
 			"duration_total_s": op["duration_total_s"], "duration_p50_s": op["duration_p50_s"],
 			"duration_p95_s": op["duration_p95_s"], "energy_j": value,
 			"cpu_package_j": secondary,
-			"ranked": value is not None and not _all_quantised(det, basis),
-			"notes": _notes(op, det, note_basis, v1_overlap, interval, value),
+			"ranked": (value is not None and not _all_quantised(det, basis)
+			           and not limited and not unverified),
+			"notes": _notes(op, det, note_basis, v1_overlap, interval, value, limited,
+			                unverified),
 		})
 	ranked = sorted((r for r in rows if r["ranked"]), key=lambda r: (-r["energy_j"],
 	                                                                 str(r["operation"])))
@@ -266,7 +382,8 @@ def _summarize(rep, acc, path=None):
 	basis = next((b for b in BASES
 	              if any(_value(op, acc.detail[op["operation"]], b, v1_overlap) is not None
 	                     for op in ops)), None)
-	rows = _rows(ops, acc, basis, v1_overlap, interval)
+	evidence = ((None, None) if basis != ("gpu", "estimated") else _power_updates(rep))
+	rows = _rows(ops, acc, basis, v1_overlap, interval, evidence)
 	ranked = [r for r in rows if r["ranked"]]
 	meas = rep.get("measurement") or {}
 	return {
@@ -282,6 +399,11 @@ def _summarize(rep, acc, path=None):
 		"fallback_reason": (None if ranked else
 		                    _fallback_reason(rep, acc, rows, v1_overlap, basis)),
 		"sample_interval_s": interval,
+		# why estimates could not be checked for power updates, so none is
+		# ranked (None: checked, or not an estimate basis); _power_evidence is
+		# for the view model's paths
+		"power_update_check_skipped": evidence[1],
+		"_power_evidence": evidence,
 		"rows": rows,
 		"has_cpu_column": any(r["cpu_package_j"] is not None for r in rows),
 		"coverage": _coverage(rep, acc),
@@ -300,7 +422,9 @@ def _basis_text(basis, interval, schema):
 	if basis == ("gpu", "estimated"):
 		rate = f"{1 / interval:g} Hz " if interval else ""
 		return (f"ESTIMATED GPU energy (~): {rate}sampled power integrated over each span,\n"
-		        f"  not a counter measurement; leaf spans only, so nothing is counted twice")
+		        f"  not a counter measurement; leaf spans only, so nothing is counted twice;\n"
+		        f"  only where the reported power changed inside every span (a time-resolution\n"
+		        f"  check, not an accuracy check)")
 	return ("measured CPU package energy (RAPL), exclusive:\n"
 	        "  a parent keeps only what its children do not cover")
 
@@ -381,15 +505,22 @@ def render(b, top=DEFAULT_TOP):
 	if hidden:
 		L.append(f"  ... {hidden} more operation{'s' if hidden > 1 else ''} in the full report")
 	if ranked:
-		L.append(f"  share: of the ranked operations' {col.replace(' est.', '')} only."
-		         + (" ~ marks an estimate." if estimated else ""))
+		# the denominator as a number: with one ranked row, "100.0%" must not
+		# read as the whole run's energy
+		total = ("~" if estimated else "") + format(sum(r["energy_j"] for r in ranked), ",.3f")
+		L.append(_wrap(f"share: of {total} J, the total of the {len(ranked)} ranked "
+		               f"operation{'s' if len(ranked) > 1 else ''} ("
+		               + ("estimated " if estimated else "measured ")
+		               + f"{DOMAIN_NAMES[basis[0]]}); not of the whole run or of unranked rows."
+		               + (" ~ marks an estimate." if estimated else "")))
 	elif estimated:
 		L.append("  ~ marks an estimate.")
 	if cpu_col:
 		L.append("  CPU pkg J: measured exclusive CPU package energy, shown, not ranked.")
 	if not ranked:
 		L.append("  Total time is inclusive: a parent's includes its children's.")
-	for tag in ("shared", "parent", "partial", "none", "overlap", "short", "quantised"):
+	for tag in ("shared", "parent", "partial", "none", "overlap", "unverified", "limited",
+	            "short", "quantised"):
 		if tag in used:
 			L.append(_wrap(LEGEND[tag].format(interval=_s(interval))))
 	L.append("")

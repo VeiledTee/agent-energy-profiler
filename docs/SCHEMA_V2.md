@@ -47,7 +47,9 @@ A v2 file (`spans.jsonl`) is JSON lines. Every record carries
 | `session_id` | str | 32 hex chars, unique per session |
 | `profiler_version` | str | `agent_energy_profiler.__version__` that wrote the file |
 | `started_unix_s` | float | wall clock (`time.time()`) |
-| `started_monotonic_s` | float | `time.monotonic()`; spans use the same clock |
+| `started_monotonic_s` | float | the monotonic clock; spans use the same clock |
+| `started_monotonic_ns` | int | `time.monotonic_ns()`. Absent before monotonic alignment (section 8) |
+| `clock` | object | the clocks the stamps come from and the monotonic clock domain (section 8). Absent before monotonic alignment |
 | `process_id` | int | writer process |
 | `host` | object | `platform`, `python`; no hostname unless the caller adds one |
 | `config.energy_scope` | `"device"` | every energy value in this file is whole-device energy. `"process"` is reserved; nothing in this package emits it |
@@ -69,10 +71,11 @@ A v2 file (`spans.jsonl`) is JSON lines. Every record carries
 | `operation_type` | str | the label's `type:` prefix, `""` if none |
 | `status` | `ok`/`error`/`timeout`/`cancelled` | how the span ended (same vocabulary as v1) |
 | `error_type` | str or null | exception class name for `error` and `cancelled` |
-| `start_unix_s`, `end_unix_s` | float | wall clock; used to join with `power.csv` |
+| `start_unix_s`, `end_unix_s` | float | wall clock: for display, and to join with `power.csv` in recordings that are not aligned on the monotonic clock (section 8) |
 | `start_monotonic_s`, `end_monotonic_s` | float | monotonic clock; used for durations and nesting |
-| `duration_s` | float | `end_monotonic_s - start_monotonic_s`; never negative. The GPU counter is read before the start timestamps and after the end timestamps, so the duration excludes the read calls and the counter window brackets it |
-| `clock_anomaly` | bool | the wall clock went backwards during the span |
+| `start_monotonic_ns`, `end_monotonic_ns` | int | `time.monotonic_ns()`; used to join with `power.csv` under monotonic alignment. Optional: absent in spans recorded before it (section 8) |
+| `duration_s` | float | `end_monotonic_s - start_monotonic_s` (from the `_ns` stamps when present); never negative. The GPU counter is read before the start timestamps and after the end timestamps, so the duration excludes the read calls and the counter window brackets it |
+| `clock_anomaly` | bool | the wall clock went backwards during the span. Under monotonic alignment its energy window is unaffected |
 | `process_id`, `thread_id` | int | where the span ran |
 | `task` | str or null | asyncio task name, if the span ran inside a task |
 | `other_sessions_active` | bool | another `Session` in this process had a span open at the same time. The device energy then includes that session's work |
@@ -118,7 +121,7 @@ device yields a valid difference; otherwise it is `unavailable` or `invalid`.
 | `counter_decrease` | an in-band end reading was lower than the start reading (reset, driver reload, or device change) |
 | `counter_discontinuity` | the sampled counter went down inside the window and could not be explained as one wrap |
 | `insufficient_samples` | fewer than two usable samples for the column |
-| `clock_anomaly` | the window's wall-clock lookup is unreliable (negative difference after a backward clock step) |
+| `clock_anomaly` | the window's lookup is unreliable (an empty or negative window, or a negative difference after a backward wall-clock step) |
 | `not_covered` | the span lies outside the sampler's timeline |
 | `devices_changed` | the set of devices differed between the start and end reading |
 | `not_read_by_mode` | the session's measurement mode does not read the counter per span (`sampled`, `hybrid`) |
@@ -126,7 +129,8 @@ device yields a valid difference; otherwise it is `unavailable` or `invalid`.
 
 ### 2.6 `session_end` (last line, when the session is closed)
 
-`ended_unix_s`, `n_spans_written`, `n_spans_dropped` (recording errors),
+`ended_unix_s`, `ended_monotonic_ns` (since monotonic alignment),
+`n_spans_written`, `n_spans_dropped` (recording errors),
 `n_foreign_process_writes_refused` (fork safety, see README),
 `sampler_exit_code`, and `n_hook_errors` when hooks were configured
 (section 7).
@@ -237,6 +241,7 @@ and are read and attributed exactly as before.
 `boundaries`), `counter_every_n_rows`, `counter_hz_effective`,
 `counter_api`, `row_timestamp`. Rows on which the counter was not read have
 an empty counter cell. A sidecar without `timeline` means `every_row`.
+Version 3 adds `clock` (section 8).
 
 **Session summary**, only when the timeline declares a `timeline` block:
 
@@ -272,6 +277,126 @@ Exporters use it to attach the span to the external trace
 
 Attributes added with `Session.bind(**attributes)` are ordinary span
 `attributes`; the span's own attributes win on a key clash.
+
+## 8. Clocks: monotonic alignment (unreleased)
+
+Spans and the sampler are different processes. Up to here they were joined
+on the wall clock (`time.time()`), which time synchronisation can step
+backwards: a step during a run moved spans outside the timeline, or gave a
+span longer than the step a shifted window that nothing flagged. New
+recordings are joined on `time.monotonic_ns()`, which is never stepped. On
+Linux every process of one boot reads the same `CLOCK_MONOTONIC`, unless it
+runs in a different time namespace.
+
+**What is recorded.** Additive; every earlier field is unchanged.
+
+| Where | Field | Meaning |
+|---|---|---|
+| `power.csv` | `t_mono_ns` (second column) | `time.monotonic_ns()`, taken with `t` before the row's reads |
+| sidecar (version 3) | `clock` | as below, for the sampler process |
+| `session_start` | `clock`, `started_monotonic_ns` | as below, for the recording process |
+| `span` | `start_monotonic_ns`, `end_monotonic_ns` | section 2.2 |
+| `session_end` | `ended_monotonic_ns` | |
+| `session_start` / `session_end` | `clock_rate` | rate observations, section 8.1 |
+
+`clock` is `{"wall": {"source": "time.time"}, "monotonic": {"source":
+"time.monotonic_ns", "implementation", "domain"}}`. `domain` is
+`linux:<boot id>:<time namespace>` (`/proc/sys/kernel/random/boot_id`,
+`/proc/self/ns/time`; `time:none` on kernels without time namespaces), or
+null off Linux or when the boot id cannot be read.
+
+**How a recording is aligned** (`clocks.choose`, recorded in
+`session_summary.json` as `timeline.alignment = {clock, domain, reason}`):
+
+| Spans' `clock` | Sidecar's `clock` | Result |
+|---|---|---|
+| absent | absent | wall clock, exactly as before; no `alignment` key is written, so earlier recordings attribute byte for byte as before |
+| absent, or no domain | any | wall clock, with the reason |
+| any | absent, or no domain | wall clock, with the reason |
+| domain D | domain D | **monotonic**; spans and rows are matched on `*_monotonic_ns` and `t_mono_ns` |
+| domain D | domain E ≠ D | refused (`ValueError`): the stamps are from another boot or time namespace |
+| domain D | domain D, `t_mono_ns` missing, blank in any row, or decreasing | refused: the timeline cannot be aligned |
+
+Under monotonic alignment a span without `*_monotonic_ns` stamps is refused:
+the file mixes kinds of timestamps. Nothing falls back silently to the wall
+clock once both sides declare the same domain.
+
+**What changes under monotonic alignment, and only there:**
+
+- coverage, every energy window, the GPU estimate's integration and the run
+  counter use monotonic seconds (`ns / 1e9`); the arithmetic is unchanged;
+- `window` gains `clock: "monotonic"`, `start_monotonic_s` and
+  `end_monotonic_s`; its `start_unix_s` and `end_unix_s` are the earliest
+  span start and latest span end on the wall clock, for display;
+  `run_counter` gains `start_monotonic_s` and `end_monotonic_s`, and its
+  `start_unix_s`/`end_unix_s` are the wall stamps of the same rows;
+- `timeline.backward_steps` still counts wall-clock steps in `power.csv`,
+  but the steps no longer move any window: the reports do not warn
+  `TIMELINE_CLOCK_STEP`, the brief does not mark estimates `unverified` for
+  them, and `CLOCK_ANOMALY` says that only the spans' wall-clock times are off.
+
+**Not corrected:** the monotonic clock's *rate*. `CLOCK_MONOTONIC` follows the
+kernel's frequency adjustment. If that is wrong, every duration, and so every
+estimate (power × duration), is off by the same fraction, on either clock
+(see README, Limitations). Counter differences are not: they are device
+readings over the same physical interval. The rate is now *detected* (next
+section); it is never corrected.
+
+### 8.1 Clock rate: detection only (unreleased)
+
+A session reads `CLOCK_MONOTONIC` and `CLOCK_MONOTONIC_RAW` as a closely
+paired observation when it starts and again when it closes, and records them.
+The comparison is made when the run is attributed. Nothing is rescaled, no
+measured or estimated value changes, and attribution keeps matching on
+`CLOCK_MONOTONIC`.
+
+| Where | Field | Meaning |
+|---|---|---|
+| `session_start` | `clock_rate.start` | an observation (below) |
+| `session_end` | `clock_rate.end` | an observation, taken before the sampler is stopped |
+| `session_summary.json` | `clock_rate` | the assessment (below); written only when `session_start` has `clock_rate` |
+
+An **observation** is `{"monotonic_ns", "raw_ns", "pair_gap_ns"}`:
+`CLOCK_MONOTONIC` is read before and after `CLOCK_MONOTONIC_RAW`; of five
+tries the one with the narrowest bracket is kept, `monotonic_ns` is the middle
+of that bracket and `pair_gap_ns` its width. Where the RAW clock cannot be
+read (not Linux, not exposed by the interpreter, a failing call) it is
+`{"unavailable": "<reason>"}`; a missing value is never replaced by zero.
+
+The **assessment** (`clocks.rate_assessment`) is `{status, reason, threshold,
+min_interval_s, interval_s, interval_monotonic_s, discrepancy, uncertainty,
+clocks: {monotonic, raw, domain}}`. `discrepancy = Δmonotonic / Δraw − 1`,
+signed (`+0.034`: `CLOCK_MONOTONIC` ran 3.4% fast, so durations on it are 3.4%
+too long); `uncertainty = (start gap + end gap) / Δraw`, the most the pairing
+alone can move it; `clocks.domain` is the recording's monotonic domain (the
+RAW clock is read in the same process, so on the same boot).
+
+| `status` | When |
+|---|---|
+| `ok` | `Δraw` ≥ 10 s and `\|discrepancy\|` ≤ 0.1% |
+| `discrepancy` | `Δraw` ≥ 10 s, `\|discrepancy\|` > 0.1% and > `uncertainty` |
+| `indeterminate` | `Δraw` ≥ 10 s, `\|discrepancy\|` > 0.1% but ≤ `uncertainty` |
+| `too_short` | `Δraw` < 10 s: the figure is kept, not judged |
+| `unavailable` | an observation is `unavailable` or malformed, or they are not in time order |
+| `incomplete` | an observation was never recorded (no `session_end`: a crashed session) |
+
+0.1% is a warning threshold, not an accuracy guarantee: a smaller difference
+is not claimed harmless, and two clocks agreeing says nothing about either one
+against true time. Only `discrepancy` produces the report warning `CLOCK_RATE`;
+every status prints a `rate` line in the text report. Recordings made before
+this have no `clock_rate` key and no line, and summarise byte for byte as
+before. `clocks.measure_rate(seconds)` checks a host without a session.
+
+### 8.2 The HTML timeline's clock (unreleased)
+
+The view model (`view_model.build`) places every span's `start_s`/`end_s`, and
+the run's `wall_s`, on the monotonic clock when **every** span carries
+`start_monotonic_ns`/`end_monotonic_ns`: seconds from the earliest monotonic
+start. A wall-clock step then cannot reorder spans or break a parent's
+extent around its children. Any span without the stamps (a v1 file, or a
+recording made before them) keeps the whole view on the wall clock, as
+before. `run.timeline_clock` (`"monotonic"` or `"wall"`) says which. Only
+positions change; no energy value does.
 
 ## Reading v1 as v2
 

@@ -35,6 +35,7 @@ from collections import Counter, defaultdict
 
 from . import __version__
 from . import attribution_v2
+from . import clocks
 from . import measurement as m
 from . import schema_v2
 from . import trajectory
@@ -170,7 +171,8 @@ class _Accumulator:
 		# per label, for the brief report only (never part of the report dict)
 		self.detail = defaultdict(lambda: {"n": 0, "parents": 0, "shared": 0,
 		                                   "below_resolution": 0, "leaf_estimate": [0.0, 0],
-		                                   "estimate_min_s": None,
+		                                   "estimate_min_s": None, "estimate_windows": [],
+		                                   "estimate_windows_monotonic": [],
 		                                   "missing": {d: Counter() for d in BOUNDARY}})
 		self.shared = 0
 		self.other_sessions = 0
@@ -300,6 +302,10 @@ class _Accumulator:
 			dur = span.get("duration_s")
 			if dur is not None and (d["estimate_min_s"] is None or dur < d["estimate_min_s"]):
 				d["estimate_min_s"] = dur
+			# the brief checks whether the power reading changed inside it, on
+			# the clock the run was aligned on
+			d["estimate_windows"].append((span.get("start_unix_s"), span.get("end_unix_s")))
+			d["estimate_windows_monotonic"].append(clocks.span_monotonic(span))
 
 
 # --------------------------------------------------------------------------
@@ -444,7 +450,35 @@ def _warn(out, code, message):
 	out.append({"code": code, "message": message})
 
 
-def _warnings(acc, rep, summary_missing=False):
+def _clock_rate_message(cr):
+	d = cr["discrepancy"]
+	return (f"{cr['reason']} (threshold {cr['threshold']:.1%}, pairing uncertainty "
+	        f"±{cr['uncertainty']:.4%}; clocks {cr['clocks']['monotonic']} vs "
+	        f"{cr['clocks']['raw']}). Durations are measured on {cr['clocks']['monotonic']}, so "
+	        f"durations and power-integrated GPU estimates (power × duration) may be "
+	        f"{'high' if d > 0 else 'low'} by about {abs(d):.1%}, and average power "
+	        f"{'low' if d > 0 else 'high'} by about the same. Counter-measured joules are not "
+	        f"affected. Nothing was corrected or rescaled: this is detected, not fixed. "
+	        f"Whether either clock matches true time is not known.")
+
+
+def _clock_rate_line(cr):
+	"""The text report's one-line account of the rate check."""
+	st = cr.get("status")
+	if st == "ok":
+		return (f"rate         {cr['clocks']['monotonic']} vs {cr['clocks']['raw']}: "
+		        f"{cr['discrepancy']:+.4%} over {cr['interval_s']:.3g} s, within "
+		        f"{cr['threshold']:.1%} (±{cr['uncertainty']:.4%} pairing)")
+	if st == "discrepancy":
+		return (f"rate         {cr['clocks']['monotonic']} vs {cr['clocks']['raw']}: "
+		        f"{cr['discrepancy']:+.4%} over {cr['interval_s']:.3g} s EXCEEDS "
+		        f"{cr['threshold']:.1%}; see warning CLOCK_RATE")
+	if cr.get("discrepancy") is not None:
+		return f"rate         not judged ({st}): {cr['reason']}; observed {cr['discrepancy']:+.4%}"
+	return f"rate         not checked ({st}): {cr.get('reason')}"
+
+
+def _warnings(acc, rep, summary_missing=False, timeline_backward_steps=None, monotonic=False):
 	w = []
 	_warn(w, "DEVICE_LEVEL", "All energy is whole-device energy (every process on the "
 	      "GPU/CPU package), attributed to spans by time window. It is most defensible "
@@ -510,9 +544,24 @@ def _warnings(acc, rep, summary_missing=False):
 			_warn(w, "DOMAIN_UNAVAILABLE", f"{domain} was not measured for any span "
 			      f"(reasons: {reasons or 'none recorded'}); totals "
 			      f"over the gpu+cpu_package+dram boundary are unavailable.")
-	if acc.clock_anomalies:
+	if acc.clock_anomalies and monotonic:
+		# the windows are on the monotonic clock, which is never stepped
+		_warn(w, "CLOCK_ANOMALY", f"{acc.clock_anomalies} spans saw the wall clock step "
+		      f"backwards. Their energy windows use the monotonic clock and are not affected; "
+		      f"only their wall-clock times are off.")
+	elif acc.clock_anomalies:
 		_warn(w, "CLOCK_ANOMALY", f"{acc.clock_anomalies} spans saw the wall clock step "
 		      f"backwards; their window lookups are unreliable.")
+	if timeline_backward_steps and not monotonic:
+		# recorded by attribution (session_summary.json timeline.backward_steps)
+		# but not visible in any span: a span longer than the step that
+		# crossed it has a valid-looking but shifted window
+		_warn(w, "TIMELINE_CLOCK_STEP", f"The hardware timeline's wall clock stepped "
+		      f"backwards {timeline_backward_steps} time(s) (power.csv timestamps decrease). "
+		      f"Spans and samples are matched by wall-clock time, so energy windows near a step "
+		      f"are unreliable even for spans not flagged CLOCK_ANOMALY, and estimates are not "
+		      f"ranked. Values are kept; profile again on a host whose clock is not being "
+		      f"stepped (seen under WSL2).")
 	meas = rep.get("measurement") or {}
 	verdict = (meas.get("counter_disturbance") or {}).get("verdict", "UNKNOWN")
 	timeline = meas.get("timeline_declared") or meas.get("timeline") or {}
@@ -698,7 +747,22 @@ def _build(path, resolution=None, key=None, visit=None):
 	rep["coverage"] = {d: {"states": dict(sorted(acc.coverage[d].items())),
 	                       "reasons": dict(sorted(acc.reasons[d].items()))}
 	                   for d in DOMAINS if acc.coverage[d]}
-	rep["warnings"] = _warnings(acc, rep, summary_missing=schema == 2 and summary is None)
+	timeline = (summary or {}).get("timeline") or {}
+	alignment = timeline.get("alignment")
+	if alignment:
+		# only recordings that declare their clocks have one (see clocks.py)
+		rep["measurement"]["clock_alignment"] = alignment
+	monotonic = (alignment or {}).get("clock") == "monotonic"
+	clock_rate = (summary or {}).get("clock_rate")
+	if clock_rate:
+		# detection only (clocks.rate_assessment); only recordings that took the
+		# observations have it
+		rep["measurement"]["clock_rate"] = clock_rate
+	rep["warnings"] = _warnings(
+		acc, rep, summary_missing=schema == 2 and summary is None,
+		timeline_backward_steps=timeline.get("backward_steps"), monotonic=monotonic)
+	if (clock_rate or {}).get("status") == "discrepancy":
+		_warn(rep["warnings"], "CLOCK_RATE", _clock_rate_message(clock_rate))
 	return rep, acc
 
 
@@ -849,6 +913,12 @@ def render_text(rep, top=20):
 			            f"{rc.get('reason') or rc.get('status') or 'no sampler timeline'})"))
 	else:
 		L.append(f"measurement  not recorded: {meas.get('note')}")
+	align = meas.get("clock_alignment")
+	if align:
+		L.append(f"clocks       spans matched to the timeline on the {align.get('clock')} clock "
+		         f"({align.get('reason')})")
+	if meas.get("clock_rate"):
+		L.append(_clock_rate_line(meas["clock_rate"]))
 	L.append("")
 
 	t = rep["totals"]

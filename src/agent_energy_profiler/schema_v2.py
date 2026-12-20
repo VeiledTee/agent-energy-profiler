@@ -30,6 +30,10 @@ SPAN_FIELDS = (
 	"energy",
 )
 
+#: optional span fields: the monotonic stamps spans are aligned on
+#: (docs/SCHEMA_V2.md, "Clocks"); absent in spans recorded before them
+MONOTONIC_NS_FIELDS = ("start_monotonic_ns", "end_monotonic_ns")
+
 DOMAIN_FIELDS = ("energy_j", "status", "reason", "source", "method", "scope",
                  "below_resolution", "update_intervals", "raw")
 
@@ -97,6 +101,14 @@ def validate(record):
 		problems.append("operation_type disagrees with the name's prefix")
 	if record["duration_s"] is not None and record["duration_s"] < 0:
 		problems.append("negative duration_s")
+	# optional (spans recorded since monotonic alignment): integer nanoseconds
+	# of time.monotonic_ns(), present together, never decreasing
+	ns = [record.get(k) for k in MONOTONIC_NS_FIELDS]
+	if any(k in record for k in MONOTONIC_NS_FIELDS):
+		if not all(isinstance(v, int) and not isinstance(v, bool) for v in ns):
+			problems.append("start_monotonic_ns and end_monotonic_ns must both be integers")
+		elif ns[1] < ns[0]:
+			problems.append("end_monotonic_ns is before start_monotonic_ns")
 	energy = record["energy"]
 	if not isinstance(energy, dict):
 		return problems + ["energy is not an object"]
@@ -220,6 +232,23 @@ def iter_records(path, resolution=None, spans_only=True):
 				yield record
 			else:
 				raise ValueError(f"{path}:{number}: unsupported schema_version {version!r}")
+
+
+def session_end_record(path):
+	"""The last session_end record of a v2 file, or None (a crashed or still
+	running session writes none)."""
+	last = None
+	with open(path) as f:
+		for line in f:
+			if '"session_end"' not in line:
+				continue
+			try:
+				record = json.loads(line)
+			except json.JSONDecodeError:
+				continue
+			if record.get("record_type") == SESSION_END:
+				last = record
+	return last
 
 
 def session_header(path):

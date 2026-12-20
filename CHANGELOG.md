@@ -7,9 +7,151 @@ Versions follow [Semantic Versioning](https://semver.org/); before 1.0, a
 minor release may change behaviour, and every such change is announced one
 minor release ahead with a warning.
 
-## Unreleased
+## 0.5.0 — unreleased
 
-Not part of 0.5.0. Measurement behaviour is unchanged.
+The first release published on PyPI. Versions 0.1.0–0.4.0 below were
+development milestones and were never published; installing 0.5.0 gives
+their changes too, so read 0.4.0 if you used the repository before.
+
+**Measurement behaviour since 0.4.0: three changes, none rewriting a
+recorded value.**
+
+- *Time axis (new recordings only).* Spans and the power timeline are matched
+  on the monotonic clock instead of the wall clock, so a wall-clock step can
+  no longer move or uncover a span. Recordings made before this declare no
+  clocks and are read and attributed exactly as before, byte for byte.
+- *Ranking.* The brief and HTML reports rank an operation by estimated GPU
+  energy only where the GPU's reported power changed inside every one of its
+  spans. Estimates are unchanged; fewer are ranked, and the rest are marked
+  `limited` or `unverified`.
+- *Clock-rate detection.* A check and a `CLOCK_RATE` warning. It changes no
+  value and corrects nothing.
+
+The v1 and v2 golden fixtures and the frozen research runs are reproduced
+exactly. One full text report also gained an explanatory line (`est. gpu J`,
+below), and `Sampler.start()` returns slightly later (below); neither
+changes a recorded value.
+
+### Changed: spans and the power timeline are matched on the monotonic clock
+
+- The sampler writes a `t_mono_ns` column (`time.monotonic_ns()`) as the
+  second column of `power.csv`, and a `clock` block in its sidecar
+  (version 3). Spans record `start_monotonic_ns`/`end_monotonic_ns`, and
+  `session_start` records `clock`: the monotonic clock domain
+  (`linux:<boot id>:<time namespace>`).
+- When both sides declare the same domain, attribution, `Session.profile`
+  and `run` match spans and samples on the monotonic clock. A wall-clock
+  step can no longer move a span outside the timeline or shift its window.
+  On the WSL2 development machine this made 1 in 4 runs end `incomplete`.
+- Clocks that cannot be compared (another boot or time namespace, a
+  `t_mono_ns` column that is missing, blank or decreasing, a span without
+  monotonic stamps) are refused with an error, never mixed.
+- Recordings that declare no clocks, i.e. everything recorded before this,
+  are matched on the wall clock exactly as before. `session_summary.json`
+  gains `timeline.alignment` only for recordings that declare clocks, and
+  the text report a `clocks` line.
+- Not corrected: the clock's *rate*. A host whose monotonic clock runs fast
+  (3.4% on one WSL2 boot) inflates durations and estimates by that fraction;
+  see the next section (detected, not corrected) and README, Limitations.
+
+### Added: clock-rate detection (detection only)
+
+- A session records a paired `CLOCK_MONOTONIC` / `CLOCK_MONOTONIC_RAW`
+  observation in `session_start` and in `session_end` (`clock_rate`).
+  Attribution writes the comparison to `session_summary.json`
+  `clock_rate`: `status`, the signed `discrepancy`, the interval, the
+  pairing `uncertainty` and the clocks and domain compared.
+- Judged only over at least 10 s; above 0.1% (and above the pairing
+  uncertainty) the reports warn `CLOCK_RATE`: durations and power × duration
+  estimates may be biased by about that fraction. Shorter sessions
+  (`too_short`), a missing or unreadable RAW clock (`unavailable`), a
+  session without `session_end` (`incomplete`) and a difference the pairing
+  could explain (`indeterminate`) are stated, not hidden; the text report
+  prints a `rate` line for each.
+- **Detected, not corrected.** No measured or estimated value, total or rank
+  changes, nothing is rescaled, and attribution still matches spans and
+  samples on `CLOCK_MONOTONIC`, not RAW. Recordings without `clock_rate`
+  (all earlier ones) have no key, line or warning.
+- `clocks.measure_rate(seconds)` checks a host without a session.
+
+### Changed: the HTML timeline's clock
+
+- Span positions and the run's extent in the HTML report (view model
+  `start_s`, `end_s`, `run.wall_s`) use monotonic seconds when every span
+  carries monotonic stamps, so a wall-clock step cannot reorder spans or move
+  a child outside its parent. Recordings without the stamps keep wall-clock
+  positions. `run.timeline_clock` says which. Energy values are unchanged.
+
+### Changed: estimates without a power update inside are not ranked
+
+- The brief summary and the HTML report rank an operation by estimated GPU
+  energy only when the GPU's reported power changed at least once inside
+  every one of its spans. The change is read from the run's power timeline;
+  a reading equal to the one before it does not count. Before, every leaf
+  estimate was ranked. Spans shorter than the sampling interval were only
+  flagged `short`, and that compared span length with the *sampler's*
+  interval, not with how often the hardware reports a new value.
+- An operation that fails the check is listed with its summed estimate (`~`)
+  and the note `limited` (or `limited k/n`), without a rank or share. The
+  check concerns temporal information, not accuracy. The basis line and
+  legend say so: a `limited` estimate may be close, and a ranked one is not
+  validated. No value changed.
+- When the power timeline is missing, unreadable or not the one attributed
+  (sample count differs), no operation is ranked by estimate. The values are
+  shown with the note `unverified (reason)`.
+- Effect: a typical run with spans under ~100 ms now ranks fewer operations,
+  or none. In the README's quick-start run, `retrieval:search` (50 ms) and
+  `verify:check` (20 ms) are now `limited 2/3`, and `llm:generate` is the only
+  ranked operation. Policy and evidence: `docs/SHORT_SPANS.md`, "How the brief
+  report ranks estimates".
+
+### Added: backward clock steps are reported
+
+- For recordings matched by wall-clock time (made before the monotonic
+  alignment above): when the hardware timeline's clock stepped backwards during a run (attribution
+  already counted this as `timeline.backward_steps`), the reports now warn
+  `TIMELINE_CLOCK_STEP`, and the brief and HTML view list estimates as
+  `unverified (timeline clock stepped backwards)` instead of ranking them. A
+  span longer than the step that crossed it was not flagged before. Seen
+  under WSL2, where on one boot the clock was stepped back ~0.7 s every
+  ~32 s. Values are unchanged.
+- When attribution refuses spans outside the timeline, the error says if the
+  clock stepped backwards.
+
+### Changed: the share's denominator is printed
+
+- The brief's `share:` line and the HTML basis line give the ranked total in
+  joules, e.g. `share: of ~33.549 J, the total of the 1 ranked operation
+  (estimated GPU); not of the whole run or of unranked rows.` Before, a lone
+  ranked operation showed `100.0%` with only "of the ranked operations' GPU
+  J" below it.
+
+### Fixed: the brief report's `short` note described the wrong method
+
+- The legend said estimates of spans shorter than the power sampling
+  interval are "interpolated, not observed". They are not interpolated:
+  such a span contains at most one power reading, and its estimate is one
+  reading (the first at or after the span's start) times its duration. The
+  legend now says so, in the brief summary and the HTML report. Values are
+  unchanged. Found by `tests/test_short_spans.py`, which pins this method.
+
+### Installation from GitHub
+
+- The package is not on PyPI yet. The README, the examples and
+  `docs/OPENTELEMETRY.md` now install from GitHub
+  (`pip install "agent-energy-profiler @ git+https://github.com/VeiledTee/agent-energy-profiler"`),
+  and so do the hints printed when an extra is missing (`gpu`, `otel`,
+  `otlp`, `plot`): the earlier `pip install 'agent-energy-profiler[gpu]'`
+  failed with "no matching distribution".
+
+### Short-operation measurements
+
+- New `docs/SHORT_SPANS.md`: what per-span values mean for operations from
+  ~1 ms to ~10 s, with an experiment on the development GPU
+  (`tools/short_span/`, results in `results/short_span/`).
+- New `tests/test_short_spans.py`: estimates of spans with zero or one power
+  reading inside, sequential short spans, and spans at the edges of the
+  hardware timeline.
 
 ### Examples
 
@@ -18,19 +160,6 @@ Not part of 0.5.0. Measurement behaviour is unchanged.
   on an NVIDIA GPU, 12 fixed questions over a fictional handbook, with
   results from an RTX 4090. Its model dependencies are listed in the
   example's own `requirements.txt`, not in the package.
-
-## 0.5.0 — unreleased
-
-The first release published on PyPI. Versions 0.1.0–0.4.0 below were
-development milestones and were never published; installing 0.5.0 gives
-their changes too, so read 0.4.0 if you used the repository before.
-
-**Measurement behaviour since 0.4.0: unchanged.** No measured or estimated
-value, report key, CSV column, schema field or attribution rule changed
-meaning. The v1 and v2 golden fixtures and the frozen research runs are
-reproduced exactly. One full text report gained an explanatory line
-(`est. gpu J`, below), and `Sampler.start()` returns slightly later (below);
-neither changes a recorded value.
 
 ### Added: `Session.profile()`
 

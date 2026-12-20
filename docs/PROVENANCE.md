@@ -140,10 +140,11 @@ here, marked, so the numbering stays stable.
 11. **Cancellation status.** *(Fixed in M1.3.)* `span()` recorded
     `KeyboardInterrupt` and `asyncio.CancelledError` as `error`, not
     `cancelled`.
-12. **Wall clock only.** *(v2 spans also record the monotonic clock.)* Events
-    and samples use `time.time()`. Backward steps are flagged, never
-    repaired. The sampler still writes wall-clock time only, so joining spans
-    to `power.csv` still depends on it.
+12. **Wall clock only.** *(v2 spans also record the monotonic clock. Fixed
+    for new recordings by monotonic alignment, unreleased: see the change
+    log below.)* Events and samples use `time.time()`. Backward steps are
+    flagged, never repaired. Recordings without the clock fields are still
+    joined to `power.csv` on the wall clock.
 13. **Import side effect.** *(Fixed in M1.4.)* Importing
     `agent_energy_profiler.sampling` initialised NVML and scanned RAPL zones.
 14. **Scaling.** *(Fixed in M1.5.)* Attribution was O(windows × samples).
@@ -1327,6 +1328,141 @@ Cost: on 150,000 synthetic spans, `report.build` takes 2.99–3.04 s against
 2.79–2.83 s before (median of 7, two rounds; about +7% for the per-label
 details, which hold a fixed number of counters per label); `brief.render`
 takes under 1 ms.
+
+**Brief report: estimates need a power update inside every span
+(unreleased).** A ranking rule of the brief and the HTML view, not a
+measurement change. An operation is ranked by estimated GPU energy only when
+the GPU's reported power changed at least once inside each of its spans. A
+change is a timeline reading that differs from the one before it, and with
+several GPUs every GPU must show one. Before, every leaf estimate was ranked.
+The reason was the short-span experiment (`docs/SHORT_SPANS.md`): spans with
+no new power value carried no information about the operation. Interleaved
+GPU and CPU operations of 2–50 ms got the same estimated power (separation
+0.96–0.97). An operation that fails is listed with its summed estimate and
+the note `limited`, without a rank or share. The rule tests temporal
+information, not accuracy, and the brief, the HTML basis text and the docs
+say so. The brief reads the timeline the attribution recorded
+(`session_summary.json` `timeline.power_file`). For a moved run it uses the
+same name beside the attributed spans, but only when the recorded sample
+count matches. Without a timeline that matches, no estimate is ranked, and
+each row is marked `unverified (reason)`.
+`report._Accumulator` keeps each leaf estimate's window per label for this.
+The report dict, `report.json`, `operations.csv`, every attributed value,
+the golden fixtures and `results/` are unchanged. Tests:
+`tests/test_short_spans.py` (`TestBriefRanking`, 9). Three existing tests
+had asserted that leaf estimates are ranked over a constant-power timeline
+(`tests/test_brief.py`, `tests/test_view_model.py`) or the fake GPU
+(`tests/test_profile.py`, 2). They now expect `limited`.
+
+**Reports: backward clock steps in the timeline, and the share's
+denominator (unreleased).** Report layer only. Spans and power samples are
+matched by wall-clock time. Attribution already counted backward steps in the
+timeline (`session_summary.json` `timeline.backward_steps`), but no report
+used the count. A span longer than the step that crossed it is not
+`clock_anomaly`, so its shifted window went unreported. Now the report adds
+the warning `TIMELINE_CLOCK_STEP` when that count is non-zero, and the brief
+and HTML view treat such a timeline like one that does not match: estimates
+are `unverified (timeline clock stepped backwards)`, never ranked. When
+attribution refuses spans outside the timeline, its error now says if the
+clock stepped. The brief's `share:` line and the HTML basis line give the
+ranked total in joules, so a single ranked row at 100% cannot read as the
+whole run. Which spans are refused, every attributed value, `report.json`
+keys (apart from the new warning code), `operations.csv`, the golden fixtures
+(none has a backward step) and `results/` are unchanged. Found during the
+audit of 2026-11-27: on that boot of the development machine, WSL2's wall
+clock was stepped back ~0.7 s every ~32 s, and 6 of 25 repeated runs of the
+`Session.profile` tests ended `incomplete` or flagged spans. The recorded
+experiments in `results/short_span/` and the `local_rag` runs have no backward
+step. Tests: `tests/test_short_spans.py` (3 new), and
+`tests/test_sampler_lifecycle.py` (sampler shutdown when its process has
+already exited; no code change was needed there).
+
+**Monotonic clock alignment (unreleased).** A semantic change, for new
+recordings only. *Defect:* spans (written by the measured program) and
+`power.csv` (written by the sampler process) were joined on `time.time()`.
+Time synchronisation steps that clock: on the development machine on
+2026-11-27 (WSL2, kernel 5.15.167.4), systemd-timesyncd stepped it back
+~0.7–1.1 s at every 32 s poll. Spans recorded after a step fell outside the
+timeline and the whole run was refused (1 of 4 fresh quickstart runs; the
+intermittent suite failures), and a span longer than the step that crossed
+it got a shifted window that nothing flagged. *Change:* the sampler writes
+`t_mono_ns` (`time.monotonic_ns()`, taken with `t`) on every row and a
+`clock` block in its sidecar (version 3); `Session` writes `clock` and
+`started_monotonic_ns` in `session_start`, `start_monotonic_ns` /
+`end_monotonic_ns` on every span (durations now come from these integers)
+and `ended_monotonic_ns` in `session_end`. The `clock` block names the
+monotonic clock domain, `linux:<boot id>:<time namespace>`. When the spans
+and the sidecar declare the same domain, attribution joins them on the
+monotonic clock: coverage, windows, the GPU estimate's integration, the
+whole-session window and the run counter, in `attribute`, `Session.profile`
+and `run`. The numerical methods are unchanged; only the time axis is.
+Different domains, a declared domain without a usable `t_mono_ns` column
+(missing, blank, decreasing), or a span without monotonic stamps in a
+monotonic run are refused with `ValueError`: no silent fallback.
+`session_summary.json` records `timeline.alignment` for every recording that
+declares clocks; `window` and `run_counter` gain monotonic bounds under
+monotonic alignment, with wall stamps kept for display. The reports print a
+`clocks` line, warn `TIMELINE_CLOCK_STEP` and mark estimates `unverified`
+for a stepped timeline only when the run was matched on the wall clock, and
+word `CLOCK_ANOMALY` as a display issue under monotonic alignment. The
+sampler's `start()` and `stop()` wait on the monotonic clock when the rows
+carry it (before, a sampler whose wall clock was behind the caller's could
+hold `stop()` until its 10 s timeout). *Unchanged:* recordings that declare
+no clocks (every artifact written before this, the golden fixtures, the
+frozen runs, `results/`) are joined on the wall clock exactly as before and
+attribute byte for byte as before, with no `alignment` key; v1 events and
+spans without clocks beside a new `power.csv` also use the wall clock (with
+`alignment.clock = "wall"` and the reason). *Not fixed:* the monotonic
+clock's rate. On the same boot `CLOCK_MONOTONIC` ran 3.4% fast against the
+Windows clock because the kernel tick was 10337 µs instead of 10000 µs
+(`adjtimex`); `CLOCK_MONOTONIC_RAW` agreed with Windows to 0.003%. That
+inflates every duration and every power × duration estimate by the same
+fraction, on either clock; counter differences are unaffected. It is a
+property of the host, separate from the steps, and is documented, not
+corrected. Tests: `tests/test_clock_alignment.py` (18: exact hand-written
+recordings with a step, nested spans across a step, boundaries, every
+refusal, legacy byte identity, and real sampler/`Session.profile`/`run`
+processes whose wall clocks are stepped back 5 s at one shared instant,
+including the same files read the old way being refused). Changed
+expectations: the sampler header and sidecar version
+(`tests/test_import_side_effects.py`, `tests/test_measurement_modes.py`);
+the hand-written timelines of `tests/test_short_spans.py` now carry the
+monotonic column as the sampler writes it, and its two wall-clock-step
+tests use a pre-alignment timeline, each with a monotonic counterpart.
+
+### Unreleased: clock-rate detection and the HTML timeline's clock
+
+*Why.* The monotonic alignment above fixed the clock's *steps*, not its
+*rate*, and said so; a host with a fast `CLOCK_MONOTONIC` (3.4% on one WSL2
+boot) would still inflate every duration and power × duration estimate with
+nothing in the artifacts to show it. The HTML view also still positioned spans
+by wall-clock time, so a step could reorder them. *Change (detection, not
+correction):* `Session` records a paired `CLOCK_MONOTONIC` /
+`CLOCK_MONOTONIC_RAW` observation in `session_start` and `session_end`
+(`clock_rate`); attribution compares them (`clocks.rate_assessment`) into
+`session_summary.json` `clock_rate`. Policy: judged only when the two
+observations are at least 10 s apart (`too_short` otherwise); a difference
+over 0.1% **and** over the pairing uncertainty is a `discrepancy` and warns
+`CLOCK_RATE` (durations and power-integrated estimates may be off by about
+that fraction, in the direction the sign gives; counter joules are not);
+over 0.1% but explainable by the pairing alone is `indeterminate`; an
+unreadable RAW clock is `unavailable` (with the reason), a session that
+never wrote `session_end` is `incomplete`. Every status prints a `rate` line
+in the text report. *Not changed:* no value, total, estimate, window or rank
+is rescaled or altered by the result; attribution keeps matching on
+`CLOCK_MONOTONIC`, not RAW; recordings without `clock_rate` (everything
+before this, the golden fixtures, the frozen runs, `results/`) summarise byte
+for byte as before, with no key, line or warning. *Not claimed:* that either
+clock matches true time (RAW agreed with the Windows clock to 0.003% on the
+boot above, one observation on one host); that 0.1% is harmless. *HTML:*
+`view_model` positions spans and the run extent on the monotonic clock when
+every span carries monotonic stamps (`run.timeline_clock = "monotonic"`), and
+on the wall clock as before otherwise. Tests: `tests/test_clock_rate.py` (34:
+the policy on exact numbers including the threshold edges, short-window
+noise, pairing uncertainty, every unavailable path; recordings that differ
+only in the rate and attribute byte for byte alike; the report warning and
+text lines; legacy and missing-`session_end` artifacts; a real `Session`
+including a forked child; a wall step reordering spans in the view).
 
 ## Remaining references to the research repository
 

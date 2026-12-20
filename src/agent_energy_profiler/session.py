@@ -73,6 +73,7 @@ import threading
 import time
 
 from . import __version__
+from . import clocks
 from . import labels as _labels
 from . import measurement as m
 from . import schema_v2
@@ -173,7 +174,7 @@ class SpanHandle:
 class _Span:
 	__slots__ = ("session", "span_id", "trace_id", "parent_span_id", "name",
 	             "operation_type", "attributes", "input_tokens", "output_tokens",
-	             "status", "status_explicit", "start_unix", "start_mono",
+	             "status", "status_explicit", "start_unix", "start_mono_ns",
 	             "gpu_start", "other_sessions", "token", "thread_id", "task",
 	             "external_parent", "__weakref__")
 
@@ -537,6 +538,8 @@ class Session:
 			self._closed = True
 			return
 		self._closed = True
+		# before the sampler stops: closing it takes ~0.2 s that is not the workload's
+		rate_end = clocks.rate_observation() if os.getpid() == self._pid else None
 		try:
 			if self.sampler is not None:
 				self.sampler_exit_code = self.sampler.stop()
@@ -552,6 +555,8 @@ class Session:
 					"record_type": schema_v2.SESSION_END,
 					"session_id": self.session_id,
 					"ended_unix_s": time.time(),
+					"ended_monotonic_ns": time.monotonic_ns(),
+					"clock_rate": {"end": rate_end},
 					"n_spans_written": self.n_spans_written,
 					"n_spans_dropped": self.n_spans_dropped,
 					"n_foreign_process_writes_refused":
@@ -693,13 +698,19 @@ class Session:
 			sampler_cfg.update(self.sampler.describe())
 		timeline = ((self.sampler.describe().get("timeline") if self.sampler is not None
 		             else None) or self._timeline)
+		started_ns = time.monotonic_ns()
 		record = {
 			"schema_version": schema_v2.SCHEMA_VERSION,
 			"record_type": schema_v2.SESSION_START,
 			"session_id": self.session_id,
 			"profiler_version": __version__,
 			"started_unix_s": time.time(),
-			"started_monotonic_s": time.monotonic(),
+			"started_monotonic_s": started_ns / 1e9,
+			"started_monotonic_ns": started_ns,
+			"clock": clocks.provenance(),
+			# first of two paired CLOCK_MONOTONIC / CLOCK_MONOTONIC_RAW readings;
+			# session_end holds the second (clocks.rate_assessment)
+			"clock_rate": {"start": clocks.rate_observation()},
 			"process_id": os.getpid(),
 			"host": {"platform": sys.platform,
 			         "python": platform.python_version()},
@@ -807,11 +818,11 @@ class Session:
 		# the two, which errs towards flagging.
 		span.gpu_start = self._read_gpu()
 		span.start_unix = time.time()
-		span.start_mono = time.monotonic()
+		span.start_mono_ns = time.monotonic_ns()
 		return span
 
 	def _end(self, span, exc):
-		end_mono = time.monotonic()
+		end_mono_ns = time.monotonic_ns()
 		end_unix = time.time()
 		gpu_end = self._read_gpu()
 		try:
@@ -832,7 +843,7 @@ class Session:
 				if not span.status_explicit:
 					status = (Status.CANCELLED.value if _is_cancellation(exc)
 					          else Status.ERROR.value)
-			duration = max(0.0, end_mono - span.start_mono)
+			duration = max(0, end_mono_ns - span.start_mono_ns) / 1e9
 			if self._reader is None:
 				gpu = m.unavailable_gpu(self._gpu_reason or "no_counter")
 			elif not self.span_counter_reads:
@@ -854,8 +865,10 @@ class Session:
 				"error_type": error_type,
 				"start_unix_s": span.start_unix,
 				"end_unix_s": end_unix,
-				"start_monotonic_s": span.start_mono,
-				"end_monotonic_s": end_mono,
+				"start_monotonic_s": span.start_mono_ns / 1e9,
+				"end_monotonic_s": end_mono_ns / 1e9,
+				"start_monotonic_ns": span.start_mono_ns,
+				"end_monotonic_ns": end_mono_ns,
 				"duration_s": duration,
 				"clock_anomaly": end_unix < span.start_unix,
 				"process_id": os.getpid(),
@@ -1052,18 +1065,22 @@ class _Profile:
 		from .cli import _fmt_domain
 		with open(session.path) as f:
 			records = [json.loads(line) for line in f if line.strip()]
-		start, end = records[0]["started_unix_s"], records[-1]["ended_unix_s"]
-		timeline = attribution_v2.Timeline(session.sampler.power_file)
-		lines = [f"  whole session, {end - start:.2f} s (device-level: everything on the "
+		first, last = records[0], records[-1]
+		start, end = first["started_unix_s"], last["ended_unix_s"]
+		mono = (first.get("started_monotonic_ns"), last.get("ended_monotonic_ns"))
+		timeline = attribution_v2.Timeline(session.sampler.power_file,
+		                                   span_clock=first.get("clock"))
+		seconds = ((mono[1] - mono[0]) / 1e9 if timeline.monotonic and None not in mono
+		           else end - start)
+		lines = [f"  whole session, {seconds:.2f} s (device-level: everything on the "
 		         f"devices, not split by operation):"]
-		if timeline.timeline_meta is not None:
-			counter = timeline.run_counter(start, end)
-			if counter:
-				span = (f", {counter['duration_s']:.2f} s" if counter.get("duration_s")
-				        is not None else "")
-				lines.append(f"    GPU, sampler run counter ({counter['n_readings']} "
-				             f"readings{span}): {_fmt_domain(counter)}")
-		window = attribution_v2._window_from_bounds(start, end, timeline, session.resolution)
+		window, counter = attribution_v2.whole_window(timeline, (start, end), mono,
+		                                              session.resolution)
+		if counter:
+			span = (f", {counter['duration_s']:.2f} s" if counter.get("duration_s")
+			        is not None else "")
+			lines.append(f"    GPU, sampler run counter ({counter['n_readings']} "
+			             f"readings{span}): {_fmt_domain(counter)}")
 		for domain, value in ((window or {}).get("domains") or {}).items():
 			lines.append(f"    {domain}, sampled counter: {_fmt_domain(value)}")
 		return lines

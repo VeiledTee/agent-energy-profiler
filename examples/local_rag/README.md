@@ -51,7 +51,7 @@ because its answers are checked.
 
 ```bash
 python3 -m venv .venv-rag
-.venv-rag/bin/pip install 'agent-energy-profiler[gpu]'       # or, in a clone: -e '.[gpu]'
+.venv-rag/bin/pip install "agent-energy-profiler[gpu] @ git+https://github.com/VeiledTee/agent-energy-profiler"   # or, in a clone: -e '.[gpu]'
 .venv-rag/bin/pip install -r examples/local_rag/requirements.txt
 .venv-rag/bin/python -c "import torch; print(torch.cuda.is_available())"   # True
 ```
@@ -163,9 +163,9 @@ to the measured row):
 **Reference checks passed:** 9 of 12 answers in each run (75%).
 
 The replies were identical in all three runs. The brief summary of run 1
-(`agent-energy-profiler report runs/rag --brief`; recorded before the
-`setup:prepare` grouping, which adds one `parent` row and changes nothing
-else):
+(`agent-energy-profiler report runs/rag --brief`, rendered by the current
+version from the stored run; recorded before the `setup:prepare` grouping,
+which adds one `parent` row and changes nothing else):
 
 ```text
 ENERGY SUMMARY (brief)
@@ -176,17 +176,22 @@ ENERGY SUMMARY (brief)
              DRAM         n/a, not measured (no_counter)
 
 Operations ranked by ESTIMATED GPU energy (~): 10 Hz sampled power integrated over each span,
-  not a counter measurement; leaf spans only, so nothing is counted twice
+  not a counter measurement; leaf spans only, so nothing is counted twice;
+  only where the reported power changed inside every span (a time-resolution
+  check, not an accuracy check)
     #  operation                    n     total       p50       p95    GPU J est.   share  notes
     1  llm:generate                12    5.44 s  460.8 ms  523.0 ms      ~749.192   76.5%
     2  llm:warmup                   1    1.81 s    1.81 s    1.81 s      ~166.570   17.0%
     3  model:load                   1    1.97 s    1.97 s    1.97 s       ~63.455    6.5%
-    4  verify:answer               12    1.1 ms     91 us    114 us        ~0.158   <0.1%  short
-    5  retrieval:search            12    627 us     53 us     59 us        ~0.086   <0.1%  short
-    6  index:build                  1    593 us    593 us    593 us        ~0.031   <0.1%  short
     -  agent:answer                12    5.44 s  461.1 ms  523.3 ms           n/a          parent
-  share: of the ranked operations' GPU J only. ~ marks an estimate.
+    -  verify:answer               12    1.1 ms     91 us    114 us        ~0.158          limited
+    -  retrieval:search            12    627 us     53 us     59 us        ~0.086          limited
+    -  index:build                  1    593 us    593 us    593 us        ~0.031          limited
+  share: of ~979.218 J, the total of the 3 ranked operations (estimated GPU); not of the whole
+    run or of unranked rows. ~ marks an estimate.
 ```
+
+(The legend lines and coverage footer are left out.)
 
 These are one host's numbers, not a benchmark. They depend on the GPU,
 driver, libraries, clocks and whatever else uses the GPU.
@@ -211,8 +216,9 @@ driver, libraries, clocks and whatever else uses the GPU.
   not "profiler overhead".
 - **Shares include setup.** The `share` column (brief summary, HTML
   explorer) is each operation's part of the *ranked estimated* rows, setup
-  included. `llm:generate` at 76.5% means 76.5% of ~979 J estimated, not of
-  the measured 1,120 J, and not of question answering alone. For the
+  included. `llm:generate` at 76.5% means 76.5% of the ~979.2 J the
+  `share:` line names, not of the measured 1,120 J, and not of question
+  answering alone. The three `limited` stages are not in that total. For the
   steady-state cost, read the `agent:answer` rows (time and full-report
   `est. gpu J`), or `setup:prepare` vs `agent:answer` in the hierarchy.
 - **Idle draw is included.** The values are whole-device energy: the GPU's
@@ -220,11 +226,16 @@ driver, libraries, clocks and whatever else uses the GPU.
   subtracted. A stage's share says where energy was used while it ran, not
   the model's marginal cost.
 - **Short stages.** Retrieval, verification and indexing take microseconds
-  to a millisecond, far below the 100 ms power sampling interval. Their
-  estimates are interpolated (the `short` note), so they show only that
-  these stages are negligible next to generation in this pipeline, not how
-  much they cost. Each generation lasts 0.3–0.8 s, a few power samples, so
-  its estimate is coarse too.
+  to a millisecond, far below the 100 ms power sampling interval. Each of
+  their spans gets one power reading (the next one) times its duration, and
+  the GPU reported no new power value inside them, so they are `limited`:
+  listed with their estimates, not ranked. Their tiny values reflect their
+  tiny durations, not a measured cost: their time (about 2 ms in all,
+  against 5.44 s of generation) is what shows that little device energy can
+  fall inside them. Each generation lasts 0.3–0.8 s
+  and contains a few power updates, so it is ranked, but its estimate is
+  still coarse: averaged power lags the load
+  ([SHORT_SPANS.md](../../docs/SHORT_SPANS.md)).
 - **Setup is kept apart from answering.** `model:load`, `index:build` and
   `llm:warmup` run once, under `setup:prepare`; no question's trace
   contains them.

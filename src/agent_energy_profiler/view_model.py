@@ -58,6 +58,7 @@ import socket
 
 from . import __version__
 from . import brief
+from . import clocks
 from . import measurement as m
 from . import report
 
@@ -237,8 +238,24 @@ class _Structure:
 		self.by_id = {}
 		self.n = 0
 		self.labels = {}         # label -> number of spans, in order of first use
+		# the monotonic extent of the spans, while every span so far carries
+		# monotonic stamps (spans recorded since monotonic alignment)
+		self.all_monotonic = True
+		self.mono_start = self.mono_end = None
+
+	def timeline_origin(self):
+		"""Where the spans' timeline starts on the monotonic clock (seconds), or
+		None: positions then come from the wall clock, as for every recording
+		made before monotonic stamps existed (or with a span lacking them)."""
+		return self.mono_start if (self.n and self.all_monotonic) else None
 
 	def visit(self, span):
+		t0, t1 = clocks.span_monotonic(span)
+		if t0 is None:
+			self.all_monotonic = False
+		else:
+			self.mono_start = t0 if self.mono_start is None else min(self.mono_start, t0)
+			self.mono_end = t1 if self.mono_end is None else max(self.mono_end, t1)
 		label = span.get("name")
 		self.labels[label] = self.labels.get(label, 0) + 1
 		sid = span.get("span_id")
@@ -262,8 +279,12 @@ class _Instances:
 	"""Every span if they fit in `limit`; otherwise, per path, the ones most
 	worth inspecting (not ok, shared, slowest), up to an equal share each."""
 
-	def __init__(self, structure, n_total, n_paths, limit, start, allow, everything):
+	def __init__(self, structure, n_total, n_paths, limit, start, allow, everything,
+	             mono_start=None):
 		self.structure = structure
+		# with a monotonic origin, positions are monotonic seconds from it: a
+		# wall-clock step cannot move or reorder a span
+		self.mono_start = mono_start
 		self.keep_all = n_total <= limit
 		self.quota = max(1, limit // max(1, n_paths))
 		self.limit = limit
@@ -300,14 +321,18 @@ class _Instances:
 		acc = span.get("accounting") or {}
 		parent = self.structure.by_id.get(span.get("parent_span_id"))
 		attrs, omitted = _filter_attributes(span.get("attributes"), self.allow, self.everything)
-		t0, t1 = span.get("start_unix_s"), span.get("end_unix_s")
+		if self.mono_start is not None:
+			m0, m1 = clocks.span_monotonic(span)
+			t0, t1, origin = m0, m1, self.mono_start
+		else:
+			t0, t1, origin = span.get("start_unix_s"), span.get("end_unix_s"), self.start
 		rec = {
 			"n": number,
 			"path": path,                       # replaced by the path's id
 			"name": span.get("name"),
 			"parent": parent[2] if parent else None,
-			"start_s": (t0 - self.start) if (t0 is not None and self.start is not None) else None,
-			"end_s": (t1 - self.start) if (t1 is not None and self.start is not None) else None,
+			"start_s": (t0 - origin) if (t0 is not None and origin is not None) else None,
+			"end_s": (t1 - origin) if (t1 is not None and origin is not None) else None,
 			"duration_s": span.get("duration_s"),
 			"status": span.get("status"),
 			"error_type": span.get("error_type"),
@@ -410,7 +435,8 @@ def _basis(summary):
 		scope = "window"
 		text = ("estimated GPU energy: sampled power integrated over each span's window; "
 		        "ranked for leaf spans that nothing overlapped, where it cannot count "
-		        "anything twice")
+		        "anything twice, and only where the reported power changed inside every "
+		        "span (a time-resolution check, not an accuracy check)")
 	else:
 		scope = "exclusive"
 		text = (f"measured {brief.DOMAIN_NAMES[domain]} energy, exclusive: a parent keeps "
@@ -445,7 +471,15 @@ def build(path, *, attributes=(), all_attributes=False, max_instances=DEFAULT_MA
 		paths.add(structure.path({"span_id": sid, "parent_span_id": parent, "name": label}))
 	n_without_id = structure.n - len(structure.by_id)
 	instances = _Instances(structure, structure.n, len(paths) + n_without_id,
-	                       max_instances, start, allow, all_attributes)
+	                       max_instances, start, allow, all_attributes,
+	                       mono_start=structure.timeline_origin())
+	# the run's extent follows the same clock as the span positions
+	if structure.timeline_origin() is not None:
+		run_wall_s = structure.mono_end - structure.mono_start
+		timeline_clock = "monotonic"
+	else:
+		run_wall_s = rep["run"].get("wall_s")
+		timeline_clock = "wall"
 
 	def path_key(span):
 		return structure.path(span)
@@ -457,7 +491,7 @@ def build(path, *, attributes=(), all_attributes=False, max_instances=DEFAULT_MA
 	rep_p, acc_p = report._build(path, resolution, key=path_key, visit=visit)
 	v1_overlap = rep["source"]["schema"] == 1 and rep["totals"]["top_level_overlap"]
 	path_rows = brief._rows(rep_p["operations"], acc_p, summary["basis"], v1_overlap,
-	                        summary["sample_interval_s"])
+	                        summary["sample_interval_s"], summary["_power_evidence"])
 	order = {label: i for i, label in enumerate(structure.labels)}
 	if redact_labels:
 		def label_of(label):
@@ -512,7 +546,10 @@ def build(path, *, attributes=(), all_attributes=False, max_instances=DEFAULT_MA
 			"name": name or _basename(os.path.abspath(path if os.path.isdir(path)
 			                                          else os.path.dirname(path) or ".")),
 			"schema": rep["source"]["schema"],
-			"wall_s": rep["run"].get("wall_s"),
+			"wall_s": run_wall_s,
+			# which clock start_s/end_s and wall_s are on: "monotonic" for
+			# recordings with monotonic stamps, else "wall" (as before)
+			"timeline_clock": timeline_clock,
 			"n_spans": rep["counts"]["spans"],
 			"status": rep["counts"]["status"],
 			"n_operations": len(summary["rows"]),
@@ -585,7 +622,8 @@ def validate(view, forbidden=(), forbidden_hosts=()):
 				if r["energy_j"] is None:
 					raise ViewModelError(f"{where}: ranked without a value")
 				tags = {n.split(" ")[0] for n in r["notes"]}
-				if tags & {"shared", "parent", "partial", "none", "overlap"}:
+				if tags & {"shared", "parent", "partial", "none", "overlap", "limited",
+				                   "unverified"}:
 					raise ViewModelError(f"{where}: ranked although {sorted(tags)}")
 			elif r.get("share") is not None:
 				raise ViewModelError(f"{where}: a share without a rank")

@@ -29,7 +29,7 @@ once; after that they run offline.
 | [quickstart.py](quickstart.py) | core package only | three named steps per request, nested spans, token counts; the README's quick start |
 | [agent_workflow](agent_workflow/) | core package only | retrieval → reasoning → verification traces, retries, concurrent (`shared`) spans; the walkthrough |
 | [cpu_workflow](cpu_workflow/) | core package only | nested spans over ordinary CPU work; why a GPU still reports energy |
-| [gpu_inference](gpu_inference/) | PyTorch with CUDA, an NVIDIA GPU | per-generation GPU energy; synchronising before a span closes |
+| [gpu_inference](gpu_inference/) | PyTorch with CUDA, an NVIDIA GPU | per-generation GPU energy of a synthetic decoder (random weights, not real inference; `--hf-model` for a real one); synchronising before a span closes |
 | [local_rag](local_rag/) | PyTorch with CUDA, `transformers`, an NVIDIA GPU (~3 GB VRAM); a one-time 3 GB model download | a real local RAG pipeline: retrieval → generation (Qwen2.5-1.5B-Instruct) → verification over 12 fixed questions; one-off setup (load, index, warm-up) as its own trace, apart from the repeated question traces; estimated per-stage vs measured whole-program GPU energy; the HTML workflow explorer |
 | [otel_tracing](otel_tracing/) | the `otel` extra | profiler spans inside an OpenTelemetry-traced service; one trace tree with energy attributes; `bind`, `session.report`, `export_spans` |
 
@@ -67,6 +67,7 @@ They predate measurement modes: spans read the counter per span
 and the sampler read it at 10 Hz. They were recorded on an RTX 4090 under
 WSL2. On that host, reading the NVML energy counter makes it under-report
 (~10–11% at the sampler's 10 Hz, more with frequent span reads; see
-docs/NVML_COUNTER_VALIDATION.md). Treat those GPU figures as lower bounds
-that illustrate the report's structure, not as reference values. The
+docs/NVML_COUNTER_VALIDATION.md). Those GPU figures are probably low
+compared with an undisturbed counter; they illustrate the report's
+structure and are not reference values. The
 agent_workflow walkthrough was recorded with 0.4.0's default mode.

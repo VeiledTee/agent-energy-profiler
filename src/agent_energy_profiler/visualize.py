@@ -1066,8 +1066,9 @@ def _pyplot():
 		matplotlib.use("Agg")
 		import matplotlib.pyplot as plt
 	except ImportError as exc:
-		raise VisualizeError("drawing figures needs matplotlib "
-		                     "(pip install 'agent-energy-profiler[plot]')") from exc
+		raise VisualizeError("drawing figures needs matplotlib (pip install "
+		                     "\"agent-energy-profiler[plot] @ "
+		                     "git+https://github.com/VeiledTee/agent-energy-profiler\")") from exc
 	return plt
 
 

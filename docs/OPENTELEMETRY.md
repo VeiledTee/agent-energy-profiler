@@ -4,8 +4,8 @@
 traces. It is optional:
 
 ```bash
-pip install 'agent-energy-profiler[otel]'    # opentelemetry-api + -sdk
-pip install 'agent-energy-profiler[otlp]'    # + OTLP/HTTP exporter for `agent-energy-profiler otel-export --endpoint`
+pip install "agent-energy-profiler[otel] @ git+https://github.com/VeiledTee/agent-energy-profiler"   # opentelemetry-api + -sdk
+pip install "agent-energy-profiler[otlp] @ git+https://github.com/VeiledTee/agent-energy-profiler"   # + OTLP/HTTP exporter for `agent-energy-profiler otel-export --endpoint`
 ```
 
 The core package never imports OpenTelemetry. Only an explicit
@@ -179,6 +179,12 @@ is overwritten):
 **Estimates** (`aep.estimate.<domain>.*`; never under `aep.energy`):
 `.status` (`estimated` / `unavailable`), `.energy_j` (only when estimated),
 `.method` (`power_integration`).
+Every attributed span gets its estimate, however short. For a span shorter
+than the power sampling interval it is one power reading times the span's
+duration, so it reflects when and how long the span ran, not what it did
+([SHORT_SPANS.md](SHORT_SPANS.md)). The brief and HTML reports' ranking
+check (`limited`, `unverified`) is not exported: do not rank exported spans
+by `aep.estimate.gpu.energy_j` without it.
 
 **Total** (`aep.energy.total.*`): `.status` (`measured` / `incomplete`),
 `.energy_j` (only when every boundary domain was measured),

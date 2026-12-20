@@ -433,7 +433,10 @@ class TestExamples(ProfileCase):
 		self.assertTrue(runs[0].startswith("agent_workflow-"))
 		self.assertIn(f"run directory: {os.path.join(Session.PROFILE_RUNS_DIR, runs[0])}",
 		              res.stdout)
-		self.assertIn("ranked by ESTIMATED GPU energy", res.stderr)
+		# the fake GPU reports a constant 50 W, so no power update falls inside
+		# any span: the estimates are listed (~) but not ranked (limited)
+		self.assertIn("GPU J est.", res.stderr)
+		self.assertIn("limited", res.stderr)
 		self.assertRegex(res.stderr, r"GPU +[0-9.,]+ J measured \(sampler counter")
 		header = records(os.path.join(self.d, Session.PROFILE_RUNS_DIR, runs[0],
 		                              "spans.jsonl"))[0]
@@ -685,7 +688,8 @@ class TestQuickStart(ProfileCase):
 		for label in ("agent:answer", "retrieval:search", "llm:generate", "verify:check"):
 			self.assertIn(label, res.stderr)
 		self.assertIn("ENERGY SUMMARY (brief)", res.stderr)
-		self.assertIn("ESTIMATED GPU energy", res.stderr)
+		self.assertIn("GPU J est.", res.stderr)       # constant fake power: listed, limited
+		self.assertIn("limited", res.stderr)
 		with open(os.path.join(run, "report.json")) as f:
 			self.assertEqual(len(json.load(f)["operations"]), 4)
 		# step 4: the CLI reads the directory

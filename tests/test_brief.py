@@ -187,18 +187,25 @@ class TestMeasured(BriefCase):
 
 class TestEstimated(BriefCase):
 
-	def test_sampled_ranks_leaf_estimates_and_lists_parents(self):
+	def test_sampled_lists_leaf_estimates_and_parents(self):
+		# The test timeline reports a constant 100 W: no power update falls in
+		# any span, so leaf estimates are shown but not ranked (limited).
+		# test_short_spans.TestBriefRanking ranks leaves that saw updates.
 		self.nested(mode="sampled", gpu=CallableReader(Counter_().read))
 		b, text = self.brief()
 		self.assertEqual(b["basis"], ("gpu", "estimated"))
 		r = rows(b)
 		for leaf in ("tool:lookup", "tool:search"):
-			self.assertTrue(r[leaf]["ranked"], leaf)
+			self.assertFalse(r[leaf]["ranked"], leaf)
+			self.assertIsNotNone(r[leaf]["energy_j"], leaf)
+			self.assertEqual(r[leaf]["notes"], ["limited"], leaf)
+		self.assertIn("have spans during which the GPU's reported power never changed",
+		              " ".join(text.split()))
 		for parent in ("agent:step", "llm:plan"):
 			self.assertFalse(r[parent]["ranked"], parent)
 			self.assertIsNone(r[parent]["energy_j"])
 			self.assertIn("parent", r[parent]["notes"])
-		self.assertIn("ESTIMATED GPU energy (~)", text)
+		self.assertIn("Not ranked by energy", text)
 		self.assertIn("GPU J est.", text)
 		self.assertIn("~", [l for l in text.splitlines() if " tool:lookup " in l][0])
 		# the whole-run GPU line is the measured run counter, never the estimates

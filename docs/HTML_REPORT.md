@@ -14,8 +14,12 @@ server, and loads nothing from the network. It has three views:
   paths (`agent:answer › llm:generate`). Repeated operations are grouped
   (`×3`) and expand to their individual spans. Each row shows the count,
   total time, p50 and p95, and energy on the run's one ranking basis, with
-  its share of the ranked rows. Notes such as `parent`, `shared`, `partial`
-  and `quantised` say why a row is not ranked. Click a row for its details;
+  its share of the ranked rows. Notes such as `parent`, `shared`, `partial`,
+  `quantised`, `limited` and `unverified` say why a row is not ranked
+  (`limited`: an estimate with no new GPU power reading inside some spans;
+  `unverified`: the power timeline needed for that check was missing or did
+  not match. Both concern time resolution, not accuracy; see
+  [SHORT_SPANS.md](SHORT_SPANS.md#how-the-brief-report-ranks-estimates)). Click a row for its details;
   click a span for its timing, status, tokens, accounting and every energy
   value: inclusive, exclusive and the window estimate, each with its kind
   and reason.
@@ -135,7 +139,7 @@ embeds. Its contract:
   - `scope` is one of `inclusive`, `exclusive`, `window` or `whole_run`.
 - **`operations` and `paths`** are rows with `energy_j`, `ranked`, `share`
   and `notes` on `basis`. A ranked row is never `shared`, `parent`,
-  `partial` or `none`, and the shares add up to 1.
+  `partial`, `none`, `limited` or `unverified`, and the shares add up to 1.
 - **`instances`** are individual spans with their cells; `instances_info`
   says how many are listed.
 - **`provenance`, `warnings`, `whole_run` and `coverage`** describe the

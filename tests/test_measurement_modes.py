@@ -239,7 +239,8 @@ class TestSamplerPolicies(Tmp):
 		rows, meta = self.sample(None)
 		self.assertTrue(all(r["gpu0_energy_mj"] for r in rows))
 		self.assertEqual(meta["timeline"]["counter_policy"], "every_row")
-		self.assertEqual(meta["version"], 2)
+		self.assertEqual(meta["version"], 3)      # 3: the clock block
+		self.assertTrue(all(int(r["t_mono_ns"]) > 0 for r in rows))
 
 	def test_boundaries_reads_the_counter_on_first_and_final_rows_only(self):
 		rows, meta = self.sample(0)

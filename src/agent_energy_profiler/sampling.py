@@ -7,7 +7,12 @@ Samples at ~10 Hz:
     (silently absent on WSL2 / locked HPC nodes; GPU columns still logged)
 
 Output CSV columns:
-  t, gpu<i>_w ..., gpu<i>_energy_mj ..., rapl_<domain>_uj ...
+  t, t_mono_ns, gpu<i>_w ..., gpu<i>_energy_mj ..., rapl_<domain>_uj ...
+
+t is the wall clock (time.time(), seconds, 3 decimals); t_mono_ns is
+time.monotonic_ns() taken at the same moment. Spans are aligned on t_mono_ns
+when both sides declare the same clock domain (clocks.py); timelines written
+before it existed have no t_mono_ns column and keep the wall-clock alignment.
 
 Every energy column is a CUMULATIVE counter that attribution.py differences
 across a window. gpu<i>_w is instantaneous power, retained for diagnostics
@@ -38,6 +43,7 @@ import signal
 import sys
 import time
 
+from . import clocks
 from .attribution import POWER_META_FORMAT, power_meta_path
 from .hardware import nvml, rapl
 
@@ -56,13 +62,15 @@ def init():
 def power_meta(rapl_paths, hz=None, counter_hz=None):
 	"""Metadata sidecar content for a power log with these RAPL counters.
 
-	Version 2 adds `timeline` (what was read and how often); version-1
-	readers ignore it.
+	Version 2 adds `timeline` (what was read and how often); version 3 adds
+	`clock` (clocks.provenance(): the t_mono_ns column's clock domain).
+	Earlier readers ignore both.
 	"""
 	meta = {
 		"format": POWER_META_FORMAT,
-		"version": 2,
+		"version": 3,
 		"rapl_max_energy_range_uj": rapl.column_ranges(rapl_paths),
+		"clock": clocks.provenance(),
 	}
 	if hz is not None:
 		meta["timeline"] = timeline_meta(hz, counter_hz)
@@ -79,7 +87,7 @@ def build_header():
 	# The cumulative counter is the same hardware register the in-band event
 	# log reads, so trajectory totals and per-event energy come from one
 	# instrument. Integrated sampled power is never the primary reference.
-	return (["t"]
+	return (["t", clocks.COLUMN]
 	        + [f"gpu{i}_w" for i in range(n)]
 	        + [f"gpu{i}_energy_mj" for i in range(n)]
 	        + rapl.column_names(zones))
@@ -122,7 +130,8 @@ def timeline_meta(hz, counter_hz):
 		"counter_hz_effective": (hz if policy == EVERY_ROW else
 		                         0.0 if policy == BOUNDARIES else hz / n),
 		"counter_api": "nvmlDeviceGetTotalEnergyConsumption",
-		"row_timestamp": "time.time() taken before the row's reads",
+		"row_timestamp": "time.time() (t) and time.monotonic_ns() (t_mono_ns), "
+		                 "taken together before the row's reads",
 	}
 
 
@@ -132,7 +141,8 @@ def sample_row(handles, rapl_paths, read_counter=True):
 	With read_counter False the energy cells are left empty: not read, which
 	every reader already treats as missing, never as zero.
 	"""
-	row = [f"{time.time():.3f}"]
+	mono = time.monotonic_ns()
+	row = [f"{time.time():.3f}", mono]
 	for h in handles:
 		watts = nvml.device_power_w(h)
 		row.append(watts if watts is not None else "")
@@ -211,20 +221,42 @@ class Sampler:
 		return self._proc is not None and self._proc.poll() is None
 
 	def _last_timestamp(self):
-		"""Timestamp of the last complete data row, or None."""
+		"""Wall-clock timestamp of the last complete data row, or None."""
+		row = self._last_row()
+		return row[0] if row is not None else None
+
+	def _last_row(self):
+		"""(wall s, monotonic ns or None) of the last complete data row, or None."""
 		try:
 			with open(self.power_file, "rb") as f:
 				data = f.read()
 		except OSError:
 			return None
 		lines = data.split(b"\n")
+		header = lines[0].split(b",") if lines else []
+		k = header.index(clocks.COLUMN.encode()) if clocks.COLUMN.encode() in header else None
 		# a complete row ends with a newline, so it is never the last element
 		for line in reversed(lines[1:-1]):
+			cells = line.split(b",")
 			try:
-				return float(line.split(b",", 1)[0])
+				wall = float(cells[0])
 			except ValueError:
 				continue
+			try:
+				mono = int(cells[k]) if k is not None else None
+			except (ValueError, IndexError):
+				mono = None
+			return wall, mono
 		return None
+
+	def _row_after(self, wall, mono):
+		"""Whether the last row was stamped after this moment: on the monotonic
+		clock when the row carries it (a wall-clock step cannot delay or fake
+		it), else on the wall clock."""
+		row = self._last_row()
+		if row is None:
+			return False
+		return row[1] > mono if row[1] is not None else row[0] > wall
 
 	def _wait_for(self, predicate, timeout):
 		deadline = time.monotonic() + timeout
@@ -253,13 +285,16 @@ class Sampler:
 			self.stop()
 			raise RuntimeError(f"sampler produced no samples; see "
 			                   f"{self.power_file}.sampler.log")
-		# Rows are stamped rounded to the millisecond, so the first stamp can
-		# lie up to 0.5 ms ahead of the clock. Return only once the clock has
-		# passed it: a span opened right after start() is then inside the
-		# timeline instead of just before it.
-		first = self._last_timestamp()
+		# Wall stamps are rounded to the millisecond, so the first one can
+		# lie up to 0.5 ms ahead of the clock. Return only once both clocks
+		# have passed the first row: a span opened right after start() is then
+		# inside the timeline instead of just before it. (The monotonic stamp
+		# is exact and taken before the row was written, so it has passed.)
+		first, first_mono = self._last_row()
 		deadline = time.monotonic() + 1.0
-		while time.time() <= first and time.monotonic() < deadline:
+		while ((time.time() <= first or (first_mono is not None
+		                                  and time.monotonic_ns() <= first_mono))
+		       and time.monotonic() < deadline):
 			time.sleep(0.0002)
 		return self
 
@@ -269,8 +304,8 @@ class Sampler:
 		if self._proc is None:
 			return self.exit_code
 		if self._proc.poll() is None:
-			requested = time.time()
-			self._wait_for(lambda: (self._last_timestamp() or 0) > requested,
+			requested, requested_mono = time.time(), time.monotonic_ns()
+			self._wait_for(lambda: self._row_after(requested, requested_mono),
 			               self.stop_timeout_s)
 			self._proc.terminate()
 			try:
