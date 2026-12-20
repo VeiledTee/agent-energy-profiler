@@ -58,7 +58,33 @@ changes a recorded value.
   (3.4% on one WSL2 boot) inflates durations and estimates by that fraction;
   see the next section (detected, not corrected) and README, Limitations.
 
+### Changed: the brief marks short spans on a CPU-package basis
+
+When operations are ranked by measured CPU package energy (a host without a
+GPU), an operation with a span shorter than the sampling interval gets the note
+`interpolated`: the counter is read at the sampling rate and a shorter span's
+value is interpolated between two readings, so it is not precisely known. The
+value, the ranking and every recorded field are unchanged; only the note and
+its legend line are new, and only on that basis (GPU rows keep `short` and
+`quantised`). The note needs the sampling interval the sidecar declares, so
+older recordings without it show no note.
+
+### Changed: `examples/cpu_workflow` is the RAPL test for your own machine
+
+`workflow.py --check-rapl` says whether CPU package and DRAM are readable
+(two reads of every zone, nothing changed) and prints temporary,
+reversible permission options. The workflow now checks each result
+(`verify:sort`, `verify:primes`, `verify:roundtrip`, against independent
+methods) and exits non-zero on a failed check; `--rounds` lengthens the run
+without growing memory. Its README is the install, check, run, brief, HTML
+walkthrough. Span names added: the three `verify:` spans.
+
 ### Fixed: a RAPL domain read through two interfaces
+
+First native-Linux RAPL run, recorded in
+[docs/RAPL_VALIDATION.md](docs/RAPL_VALIDATION.md): collection and attribution
+worked on one Intel host without a GPU. Accuracy is not validated: no external
+meter, one socket, one machine.
 
 On an Intel host that lists package-0 and its DRAM under both `intel-rapl`
 (MSR) and `intel-rapl-mmio`, with the mmio zones root-only, the empty mmio

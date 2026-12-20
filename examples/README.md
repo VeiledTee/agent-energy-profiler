@@ -28,10 +28,25 @@ once; after that they run offline.
 |---|---|---|
 | [quickstart.py](quickstart.py) | core package only | three named steps per request, nested spans, token counts; the README's quick start |
 | [agent_workflow](agent_workflow/) | core package only | retrieval → reasoning → verification traces, retries, concurrent (`shared`) spans; the walkthrough |
-| [cpu_workflow](cpu_workflow/) | core package only | nested spans over ordinary CPU work; why a GPU still reports energy |
+| [cpu_workflow](cpu_workflow/) | core package only | **test RAPL on your own Linux machine:** nested spans over real CPU and memory work, each result checked; `--check-rapl` says whether package and DRAM counters are readable; temporary permission options; why a GPU still reports energy |
 | [gpu_inference](gpu_inference/) | PyTorch with CUDA, an NVIDIA GPU | per-generation GPU energy of a synthetic decoder (random weights, not real inference; `--hf-model` for a real one); synchronising before a span closes |
 | [local_rag](local_rag/) | PyTorch with CUDA, `transformers`, an NVIDIA GPU (~3 GB VRAM); a one-time 3 GB model download | a real local RAG pipeline: retrieval → generation (Qwen2.5-1.5B-Instruct) → verification over 12 fixed questions; one-off setup (load, index, warm-up) as its own trace, apart from the repeated question traces; estimated per-stage vs measured whole-program GPU energy; the HTML workflow explorer |
 | [otel_tracing](otel_tracing/) | the `otel` extra | profiler spans inside an OpenTelemetry-traced service; one trace tree with energy attributes; `bind`, `session.report`, `export_spans` |
+
+**Want to know whether CPU package and DRAM energy work on your Linux
+machine?** Use [cpu_workflow](cpu_workflow/):
+
+```bash
+python examples/cpu_workflow/workflow.py --check-rapl       # are the counters readable? changes nothing
+python examples/cpu_workflow/workflow.py --rounds 10        # run it; brief summary on stderr
+```
+
+It needs no GPU and no root for the profiler itself, and its README covers
+the temporary permission options and the offline HTML report. What it shows is
+that collection works on your machine; it is not a check of accuracy. What
+was observed on the one machine tried so far is in
+[docs/RAPL_VALIDATION.md](../docs/RAPL_VALIDATION.md), which is a record, not
+something to reproduce.
 
 All of them record with `Session.profile(...)`, so each works two ways:
 

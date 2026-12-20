@@ -515,7 +515,7 @@ Python 3.9–3.14, tested in CI on every version.
 
 | Host | GPU energy | CPU package / DRAM | Tested |
 |---|---|---|---|
-| Linux with an NVIDIA GPU (Volta or newer) | NVML counter | RAPL, if `/sys/class/powercap` (Intel or AMD) or `amd_energy` is readable | not yet on physical hardware; CI uses synthetic counters |
+| Linux with an NVIDIA GPU (Volta or newer) | NVML counter | RAPL, if `/sys/class/powercap` (Intel or AMD) or `amd_energy` is readable | GPU: not yet on physical hardware. RAPL: one Intel host without a GPU, collection only ([docs/RAPL_VALIDATION.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/RAPL_VALIDATION.md)); CI uses synthetic counters |
 | WSL2 with an NVIDIA GPU | NVML counter | not available (WSL2 has no RAPL) | yes: RTX 4090, driver 610.88 (the development machine) |
 | VMs, most containers, shared HPC nodes | often available | usually not available | no |
 | Linux without an NVIDIA GPU | not available | as above | CI (GitHub-hosted Ubuntu runners) |
@@ -607,8 +607,12 @@ The profiler reports what the hardware counters report. In particular:
   value has been compared with an external power meter
   ([docs/HARDWARE_VALIDATION_PROTOCOL.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/HARDWARE_VALIDATION_PROTOCOL.md)
   describes how it would be).
-- **RAPL (CPU package, DRAM) has not been validated on real hardware.** It is
-  tested only with synthetic counters.
+- **RAPL (CPU package, DRAM) collection has run on one native Linux machine
+  (Intel i7-10700, one socket, no GPU), but its accuracy has not been
+  validated on real hardware.** No external meter was used, no multi-socket
+  host was tried, and the counters there were readable only after an operator
+  changed their permissions. Multi-socket handling is tested only with synthetic counters
+  ([docs/RAPL_VALIDATION.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/RAPL_VALIDATION.md)).
 - **Spans and hardware samples are matched on the monotonic clock** when
   both were recorded on the same Linux boot (the report says `clocks ...
   monotonic`), so a wall-clock step cannot move them. Recordings made
@@ -684,6 +688,8 @@ OpenTelemetry attribute namespace `aep.*`, and the recorded value
 | LangGraph | [docs/LANGGRAPH.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/LANGGRAPH.md) |
 | Short operations (1 ms–10 s): feasibility and overhead | [docs/SHORT_SPANS.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/SHORT_SPANS.md), data in [results/short_span/](https://github.com/VeiledTee/agent-energy-profiler/blob/main/results/short_span/summary.md) |
 | GPU counter disturbance study | [docs/NVML_COUNTER_VALIDATION.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/NVML_COUNTER_VALIDATION.md), raw data in [results/](https://github.com/VeiledTee/agent-energy-profiler/blob/main/results/README.md) |
+| Test RAPL (CPU package, DRAM) on your own Linux machine | [examples/cpu_workflow/](https://github.com/VeiledTee/agent-energy-profiler/blob/main/examples/cpu_workflow/README.md) |
+| First RAPL run on native Linux, and what it does not show | [docs/RAPL_VALIDATION.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/RAPL_VALIDATION.md) |
 | How accuracy would be validated with an external meter | [docs/HARDWARE_VALIDATION_PROTOCOL.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/HARDWARE_VALIDATION_PROTOCOL.md) |
 | Origin, reference artifacts and change log of measurement semantics | [docs/PROVENANCE.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/docs/PROVENANCE.md) |
 | Release notes | [CHANGELOG.md](https://github.com/VeiledTee/agent-energy-profiler/blob/main/CHANGELOG.md) |

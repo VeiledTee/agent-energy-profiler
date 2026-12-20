@@ -1,9 +1,12 @@
 # Hardware validation protocol
 
-**Status: not yet carried out.** No bare-metal measurement and no external
-power reference exist for this project yet. Every accuracy statement
-elsewhere in the documentation is limited to internal consistency on one
-RTX 4090 under WSL2 (driver 610.88). This document says what has to be done
+**Status: not yet carried out.** No external power reference exists for this
+project yet. One bare-metal run has been made, of CPU package and DRAM only,
+on one Intel host without a GPU; it shows that RAPL collection and
+attribution work there and nothing about accuracy
+([RAPL_VALIDATION.md](RAPL_VALIDATION.md)). Every accuracy statement
+elsewhere in the documentation is limited to internal consistency, and the
+GPU statements to one RTX 4090 under WSL2 (driver 610.88). This document says what has to be done
 before any GPU (or CPU/DRAM) energy figure from this profiler can be called
 accurate, and how a result passes or fails.
 

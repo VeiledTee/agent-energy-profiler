@@ -171,7 +171,8 @@ class _Accumulator:
 		# per label, for the brief report only (never part of the report dict)
 		self.detail = defaultdict(lambda: {"n": 0, "parents": 0, "shared": 0,
 		                                   "below_resolution": 0, "leaf_estimate": [0.0, 0],
-		                                   "estimate_min_s": None, "estimate_windows": [],
+		                                   "estimate_min_s": None, "min_s": None,
+			                                   "estimate_windows": [],
 		                                   "estimate_windows_monotonic": [],
 		                                   "missing": {d: Counter() for d in BOUNDARY}})
 		self.shared = 0
@@ -279,6 +280,9 @@ class _Accumulator:
 		estimates can be added up (leaf spans nothing else overlapped)."""
 		d = self.detail[self.key(span)]
 		d["n"] += 1
+		dur = span.get("duration_s")
+		if dur is not None and (d["min_s"] is None or dur < d["min_s"]):
+			d["min_s"] = dur
 		if acc is not None:
 			d["parents"] += bool(acc.get("n_children"))
 			d["shared"] += acc.get("attribution") == "shared"

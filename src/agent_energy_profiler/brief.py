@@ -76,6 +76,10 @@ LEGEND = {
 	         "estimate is one power reading (the first at or after the span's start) "
 	         "times the span's duration, so it reflects when and how long the span ran, "
 	         "not what it did",
+	"interpolated": "interpolated: spans shorter than the {interval} sampling interval; the "
+	                "counter is read that often and the span's value is interpolated between "
+	                "two readings, so it shows when and how long the span ran more than what it "
+	                "did, and is not precisely known",
 	"quantised": "quantised: spans shorter than the GPU counter's update interval; their "
 	             "values are quantised and may not represent the span (not ranked when "
 	             "all are)",
@@ -228,6 +232,11 @@ def _notes(op, det, basis, v1_overlap, interval, value, limited=None, unverified
 	elif basis == ("gpu", "estimated") and interval:
 		if det["estimate_min_s"] is not None and det["estimate_min_s"] < interval:
 			notes.append("short")
+	if (basis == ("cpu_package", "measured") and value is not None and interval
+	        and det["min_s"] is not None and det["min_s"] < interval):
+		# RAPL is read at the sampling rate; a span between two readings gets
+		# an interpolated value. Ranking is unchanged: the row is only marked
+		notes.append("interpolated")
 	if basis == ("gpu", "measured") and det["below_resolution"]:
 		notes.append("quantised" if _all_quantised(det, basis)
 		             else f"quantised {det['below_resolution']}/{det['n']}")
@@ -520,7 +529,7 @@ def render(b, top=DEFAULT_TOP):
 	if not ranked:
 		L.append("  Total time is inclusive: a parent's includes its children's.")
 	for tag in ("shared", "parent", "partial", "none", "overlap", "unverified", "limited",
-	            "short", "quantised"):
+	            "short", "interpolated", "quantised"):
 		if tag in used:
 			L.append(_wrap(LEGEND[tag].format(interval=_s(interval))))
 	L.append("")

@@ -449,7 +449,8 @@ class TestExamples(ProfileCase):
 		with open(os.path.join(out, "report.json")) as f:
 			ops = {op["operation"] for op in json.load(f)["operations"]}
 		self.assertEqual(ops, {"pipeline:run", "data:generate", "compute:sort",
-		                       "compute:primes", "io:serialize"})
+		                       "compute:primes", "io:serialize", "verify:sort",
+		                       "verify:primes", "verify:roundtrip"})
 		res = self.example("cpu_workflow/workflow.py", "--scale", "0.02", "--out-dir", out)
 		self.assertNotEqual(res.returncode, 0)                 # never overwritten
 		self.assertIn("FileExistsError", res.stderr)
